@@ -1,89 +1,65 @@
-# ingest/embed.py
-import json, sys
-from functools import lru_cache
-from pathlib import Path
+"""Offline: build the Qdrant index for one award from its chunks file.
 
-import chromadb
-from sentence_transformers import SentenceTransformer, CrossEncoder
+    python -m ingest.embed MA000009
+"""
+import argparse
+import json
+import logging
+import uuid
 
-MODEL = "BAAI/bge-m3"
-RERANKER = "BAAI/bge-reranker-v2-m3"
-DB_DIR = "data/chroma"
-COLLECTION = "awards"
+from qdrant_client import models
 
+from app import config
+from app.retriever import award_filter, encode_dense, encode_sparse, get_client
 
-@lru_cache
-def get_model():
-    return SentenceTransformer(MODEL)
-
-
-@lru_cache
-def get_reranker():
-    return CrossEncoder(RERANKER, max_length=512)
+log = logging.getLogger(__name__)
+PAYLOAD_FIELDS = ("award", "clause", "parent_clause", "title", "part", "text")
 
 
-@lru_cache
-def get_collection():
-    client = chromadb.PersistentClient(path=DB_DIR)
-    return client.get_or_create_collection(COLLECTION, metadata={"hnsw:space": "cosine"})
+def ensure_collection(dim: int) -> None:
+    client = get_client()
+    if client.collection_exists(config.COLLECTION):
+        return
+    client.create_collection(
+        config.COLLECTION,
+        vectors_config={"dense": models.VectorParams(size=dim, distance=models.Distance.COSINE)},
+        sparse_vectors_config={"sparse": models.SparseVectorParams(modifier=models.Modifier.IDF)},
+    )
 
 
-def build(award):
-    chunks = json.loads(Path(f"data/processed/{award}_chunks.json").read_text(encoding="utf-8"))
+def build(award: str) -> int:
+    path = config.PROCESSED_DIR / f"{award}_chunks.json"
+    chunks = json.loads(path.read_text(encoding="utf-8"))
+    bad = [i for i, c in enumerate(chunks) if not c.get("text") or not c.get("clause")]
+    if bad:
+        raise ValueError(f"{len(bad)} chunks missing text or clause, e.g. index {bad[0]}")
+
     texts = [c["text"] for c in chunks]
+    dense, sparse = encode_dense(texts), encode_sparse(texts)
 
-    vecs = get_model().encode(texts, batch_size=16, normalize_embeddings=True,
-                              show_progress_bar=True)
-
-    col = get_collection()
-    col.delete(where={"award": award})          # clean re-run, no stale chunks
-
-    col.add(
-        ids=[f"{award}-{i}" for i in range(len(chunks))],
-        embeddings=vecs.tolist(),
-        documents=texts,
-        metadatas=[{
-            "award": c["award"],
-            "clause": str(c.get("clause") or ""),
-            "parent_clause": str(c.get("parent_clause") or ""),
-            "title": c.get("title") or "",
-            "part": c.get("part") or "",
-        } for c in chunks],
-    )
-    print(f"stored {len(chunks)} chunks for {award} -> {DB_DIR}")
+    ensure_collection(len(dense[0]))
+    client = get_client()
+    client.delete(config.COLLECTION, points_selector=models.FilterSelector(filter=award_filter(award)))
+    client.upsert(config.COLLECTION, points=[
+        models.PointStruct(
+            id=str(uuid.uuid5(uuid.NAMESPACE_URL, f"{award}-{c['clause']}-{i}")),
+            vector={"dense": d, "sparse": s},
+            payload={f: str(c.get(f) or "") for f in PAYLOAD_FIELDS},
+        )
+        for i, (c, d, s) in enumerate(zip(chunks, dense, sparse))
+    ])
+    log.info("stored %d chunks for %s", len(chunks), award)
+    return len(chunks)
 
 
-def search(query, k=4, award=None, rerank=False, fetch=20):
-    # step 1: vector search (fetch more than k if we will rerank)
-    n = fetch if rerank else k
-    q = get_model().encode([query], normalize_embeddings=True).tolist()
-    res = get_collection().query(
-        query_embeddings=q, n_results=n,
-        where={"award": award} if award else None,
-    )
-    results = [
-        {"text": d, "score": round(1 - dist, 3), **m}
-        for d, m, dist in zip(res["documents"][0], res["metadatas"][0], res["distances"][0])
-    ]
-    if not rerank:
-        return results
-
-    # step 2: cross encoder reads (question, chunk) together and re-scores
-    scores = get_reranker().predict([(query, r["text"]) for r in results])
-    for r, s in zip(results, scores):
-        r["vector_score"] = r["score"]
-        r["score"] = round(float(s), 3)
-    results.sort(key=lambda r: r["score"], reverse=True)
-    return results[:k]
+def main() -> None:
+    logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    p = argparse.ArgumentParser(description="Build the Qdrant index for an award")
+    p.add_argument("award", help="award code, e.g. MA000009")
+    n = build(p.parse_args().award)
+    print(f"stored {n} chunks")
+    get_client().close()
 
 
 if __name__ == "__main__":
-    if len(sys.argv) < 2:
-        print('usage: python ingest/embed.py MA000009   OR   search "question" [--rerank]')
-    elif sys.argv[1] == "search":
-        rerank = "--rerank" in sys.argv
-        words = [w for w in sys.argv[2:] if w != "--rerank"]
-        for r in search(" ".join(words), rerank=rerank):
-            print(f"{r['score']}  clause {r['clause']}  {r['title']}")
-    else:
-        build(sys.argv[1])
+    main()

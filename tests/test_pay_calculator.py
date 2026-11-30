@@ -2,7 +2,7 @@
 
 Expected rates come from MA000009 Schedule B.2.1 and B.2.3 (rates from 1 July 2026).
 
-Uses the fixed test data in tests/fixtures/ (see make_fixtures.py), so no download is needed.
+Needs real data first:  python ingest/sync_rates.py MA000009
 Run from the paycheck-au folder:  python -m pytest -v
 """
 
@@ -114,3 +114,84 @@ def test_accepts_date_as_text():
 def test_date_before_any_rates_is_rejected():
     with pytest.raises(ValueError, match="No row found"):
         calculate("Level 2", "casual", "sunday", 6, date(1999, 1, 1))
+
+
+# --- Line items ------------------------------------------------------------------
+
+ALL_CASES = [
+    *cases(CASUAL, "casual"),
+    *cases(FULL_TIME, "full_time"),
+    *cases(FULL_TIME, "part_time"),
+]
+
+
+@pytest.mark.parametrize("level, employment, day, expected", ALL_CASES)
+@pytest.mark.parametrize("hours", [1, 6, 6.5, 7.25])
+def test_line_items_add_up_exactly(level, employment, day, expected, hours):
+    r = calculate(level, employment, day, hours, ON)
+    assert sum(i.hourly for i in r.line_items) == r.hourly_rate
+    assert sum(i.amount for i in r.line_items) == r.total
+    assert sum(i.percent for i in r.line_items) == r.percent
+
+
+def test_casual_sunday_breakdown():
+    r = calculate("Level 2", "casual", "sunday", 6, ON)
+    labels = [(i.label, i.percent, i.hourly, i.amount, i.clause) for i in r.line_items]
+    assert labels == [
+        ("Base rate", 100, Decimal("27.08"), Decimal("162.48"), "18.1"),
+        ("Casual loading", 25, Decimal("6.77"), Decimal("40.62"), "11.1"),
+        ("Sunday penalty", 50, Decimal("13.54"), Decimal("81.24"), "29.2"),
+    ]
+
+
+def test_casual_weekday_has_loading_but_no_penalty():
+    r = calculate("Level 2", "casual", "weekday", 4, ON)
+    assert [i.label for i in r.line_items] == ["Base rate", "Casual loading"]
+
+
+def test_full_time_weekday_is_base_rate_only():
+    r = calculate("Level 2", "full_time", "weekday", 8, ON)
+    assert [i.label for i in r.line_items] == ["Base rate"]
+
+
+@pytest.mark.parametrize("employment", ["full_time", "part_time"])
+def test_permanent_staff_get_no_casual_loading(employment):
+    r = calculate("Level 2", employment, "sunday", 8, ON)
+    assert "Casual loading" not in [i.label for i in r.line_items]
+
+
+# --- MAPD record IDs -------------------------------------------------------------
+
+
+def test_returns_mapd_record_ids():
+    r = calculate("Level 2", "casual", "sunday", 6, ON)
+    assert r.classification_id == 246
+    assert r.pay_rate_id == "BR89892"
+    assert isinstance(r.penalty_id, int)
+
+
+# --- Messy real data ---------------------------------------------------------------
+
+
+def test_ignores_penalty_rows_with_missing_descriptions(monkeypatch):
+    """The real penalties.csv has some rows with an empty clause_description.
+
+    They must be skipped, not crash the filter.
+    """
+    import pandas as pd
+
+    from app import pay_calculator
+
+    real_load = pay_calculator.load
+
+    def load_with_blank_rows(name):
+        df = real_load(name)
+        if name == "penalties":
+            blank = df.iloc[[0]].copy()
+            blank["clause_description"] = None
+            blank["penalty_description"] = None
+            df = pd.concat([df, blank], ignore_index=True)
+        return df
+
+    monkeypatch.setattr(pay_calculator, "load", load_with_blank_rows)
+    assert calculate("Level 2", "casual", "sunday", 6, ON).total == Decimal("284.34")

@@ -17,3 +17,4 @@ pytest==9.2.0
 
 qdrant-client
 fastembed
+hypothesis==6.170.24

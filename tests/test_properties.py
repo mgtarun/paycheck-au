@@ -95,3 +95,30 @@ def test_more_hours_never_pays_less(level, employment, day, a, b):
         calculate(level, employment, day, long, ON).total
         >= calculate(level, employment, day, short, ON).total
     )
+
+
+# --- Junior rates ----------------------------------------------------------------
+
+ages = st.integers(min_value=13, max_value=30)
+
+
+@given(level=levels, employment=employments, day=days, a=ages, b=ages)
+def test_older_never_paid_less(level, employment, day, a, b):
+    young, old = sorted([a, b])
+    assert (
+        calculate(level, employment, day, 6, ON, age=young).hourly_rate
+        <= calculate(level, employment, day, 6, ON, age=old).hourly_rate
+    )
+
+
+@given(level=levels, employment=employments, day=days, age=ages, office=st.booleans())
+def test_junior_never_paid_more_than_adult(level, employment, day, age, office):
+    adult = calculate(level, employment, day, 6, ON)
+    junior = calculate(level, employment, day, 6, ON, age=age, junior_office=office)
+    assert junior.hourly_rate <= adult.hourly_rate
+
+
+@given(level=levels, employment=employments, day=days, age=ages, h=hours)
+def test_junior_line_items_add_up(level, employment, day, age, h):
+    r = calculate(level, employment, day, h, ON, age=age)
+    assert sum(i.amount for i in r.line_items) == r.total

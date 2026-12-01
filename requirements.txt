@@ -10,11 +10,13 @@ lxml==6.1.3
 
 # Search: embeddings, reranking, vector database (ingest/embed.py)
 sentence-transformers==6.3.0
+qdrant-client
+fastembed
 
 
 # Testing
 pytest==9.2.0
-
-qdrant-client
-fastembed
 hypothesis==6.170.24
+
+# Typed inputs and outputs for the pay tool (app/pay_tool.py)
+pydantic==2.14.4

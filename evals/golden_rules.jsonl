@@ -1,18 +1,50 @@
-{"q": "when does overtime start", "clause": "28"}
-{"q": "can my boss make me work overtime", "clause": "28"}
-{"q": "can I get time off instead of overtime pay", "clause": "28"}
-{"q": "what extra do I get for working after 7pm on a weekday", "clause": "29"}
-{"q": "what is the casual loading", "clause": "11"}
-{"q": "how am I paid for working on a public holiday", "clause": "29"}
-{"q": "how many hours can a casual work in one shift", "clause": "11"}
-{"q": "when do I get a meal break", "clause": "16"}
-{"q": "do I get a meal allowance when I work late overtime", "clause": "26"}
-{"q": "does my employer have to pay for my uniform or laundry", "clause": "26"}
-{"q": "do I get paid extra for being the first aid officer", "clause": "26"}
-{"q": "how much notice must my boss give to change my roster", "clause": "39"}
-{"q": "what is a split shift and what are the rules", "clause": "15"}
-{"q": "how much notice to quit or be fired", "clause": "41"}
-{"q": "I sometimes do a higher level job, do I get paid more", "clause": "22"}
-{"q": "can my boss take money from my pay for breakages", "clause": "36"}
-{"q": "what are the rules for junior employees pay", "clause": "13"}
-{"q": "does this award cover me if I work in a pub", "clause": "4"}
+{"q": "when does overtime start", "clause": ["28"], "type": "plain"}
+{"q": "can my boss make me work overtime", "clause": ["28"], "type": "plain"}
+{"q": "can I get time off instead of overtime pay", "clause": ["28"], "type": "plain"}
+{"q": "what extra do I get for working after 7pm on a weekday", "clause": ["29"], "type": "plain"}
+{"q": "what is the casual loading", "clause": ["11"], "type": "plain"}
+{"q": "how am I paid for working on a public holiday", "clause": ["29"], "type": "plain"}
+{"q": "how many hours can a casual work in one shift", "clause": ["11"], "type": "plain"}
+{"q": "when do I get a meal break", "clause": ["16"], "type": "plain"}
+{"q": "do I get a meal allowance when I work late overtime", "clause": ["26"], "type": "plain"}
+{"q": "does my employer have to pay for my uniform or laundry", "clause": ["26"], "type": "plain"}
+{"q": "do I get paid extra for being the first aid officer", "clause": ["26"], "type": "plain"}
+{"q": "how much notice must my boss give to change my roster", "clause": ["39"], "type": "plain"}
+{"q": "what is a split shift and what are the rules", "clause": ["15", "26"], "type": "plain"}
+{"q": "how much notice to quit or be fired", "clause": ["41"], "type": "plain"}
+{"q": "I sometimes do a higher level job, do I get paid more", "clause": ["22"], "type": "plain"}
+{"q": "can my boss take money from my pay for breakages", "clause": ["36"], "type": "plain"}
+{"q": "what are the rules for junior employees pay", "clause": ["13"], "type": "plain"}
+{"q": "does this award cover me if I work in a pub", "clause": ["4"], "type": "plain"}
+{"q": "what is the minimum shift length for a casual", "clause": ["11"], "type": "plain"}
+{"q": "how are overtime hours calculated if I do overtime on two different days", "clause": ["28"], "type": "plain"}
+{"q": "if two penalty rates apply at the same time do I get both", "clause": ["29"], "type": "plain"}
+{"q": "do I get extra annual leave loading", "clause": ["30"], "type": "plain"}
+{"q": "do casual employees get annual leave", "clause": ["30"], "type": "plain"}
+{"q": "how often must I be paid, weekly or fortnightly", "clause": ["23"], "type": "plain"}
+{"q": "how many hours a week is full time", "clause": ["9"], "type": "plain"}
+{"q": "can my part time guaranteed hours be changed", "clause": ["10"], "type": "plain"}
+{"q": "can a worker under 18 work more than 10 hours a day", "clause": ["13"], "type": "plain"}
+{"q": "can a junior work behind the bar serving alcohol", "clause": ["13"], "type": "plain"}
+{"q": "what happens if my employer does not let me take my meal break", "clause": ["16"], "type": "plain"}
+{"q": "can my employer deduct money for meals and accommodation", "clause": ["37"], "type": "plain"}
+{"q": "can I be paid a yearly salary instead of hourly award rates", "clause": ["24"], "type": "plain"}
+{"q": "does my employer have to pay superannuation", "clause": ["27"], "type": "plain"}
+{"q": "how do I raise a dispute with my employer about the award", "clause": ["40"], "type": "plain"}
+{"q": "do I get paid extra if I must use my own knives as a cook", "clause": ["26"], "type": "plain"}
+{"q": "is there an allowance if I drive a forklift", "clause": ["26"], "type": "plain"}
+{"q": "what if my shift finishes late and there is no public transport", "clause": ["26"], "type": "plain"}
+{"q": "can my employer make me do jobs from a different classification", "clause": ["17"], "type": "plain"}
+{"q": "how do I work out my classification level", "clause": ["14", "Schedule A"], "type": "plain"}
+{"q": "do apprentices under 18 have to work overtime", "clause": ["12"], "type": "plain"}
+{"q": "can my employer force me to take annual leave during a shutdown", "clause": ["30"], "type": "plain"}
+{"q": "do i get paid more for arvo and late night shifts", "clause": ["29"], "type": "slang"}
+{"q": "boss wants me to do a double, do i get OT", "clause": ["28"], "type": "slang"}
+{"q": "how much do i get for a sunday shift as a casual", "clause": ["29", "Schedule B"], "type": "slang"}
+{"q": "can they send me home after 1 hour", "clause": ["11"], "type": "slang"}
+{"q": "what does clause 29.2 say", "clause": ["29"], "type": "keyword"}
+{"q": "split shift allowance", "clause": ["26"], "type": "keyword"}
+{"q": "annual leave loading 17.5%", "clause": ["30"], "type": "keyword"}
+{"q": "individual flexibility arrangement", "clause": ["5"], "type": "keyword"}
+{"q": "airport catering travel allowance", "clause": ["26"], "type": "keyword"}
+{"q": "Managerial Staff (Hotels) salary absorption", "clause": ["25"], "type": "keyword"}

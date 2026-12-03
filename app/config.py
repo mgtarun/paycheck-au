@@ -22,4 +22,4 @@ QDRANT_LOCAL_PATH = DATA_DIR / "qdrant"
 TOP_K = int(os.getenv("TOP_K", "4"))
 FETCH_K = int(os.getenv("FETCH_K", "20"))      # candidates per search before fusion / rerank
 SEARCH_MODE = os.getenv("SEARCH_MODE", "dense")          # dense | sparse | hybrid
-RERANK = os.getenv("RERANK", "true").lower() == "true"
+RERANK = os.getenv("RERANK", "false").lower() == "true"

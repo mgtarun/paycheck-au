@@ -1,15 +1,18 @@
 """Calculate award pay for one shift from the MAPD CSVs. Pure Python, no LLM.
 
-v1 scope: Hospitality award (MA000009), adult employees, ordinary hours only.
-Not yet covered: overtime, evening/night penalties, junior and apprentice rates,
-allowances, managerial and casino gaming staff.
+Scope: Hospitality award (MA000009), ordinary hours, adult and junior employees.
+Not yet covered: overtime, evening/night penalties, apprentices, allowances,
+managerial and casino gaming staff.
 
-Run: python app/pay_calculator.py "Level 2" casual sunday 6 [YYYY-MM-DD]
-The optional date is the shift date (default: today), so past shifts use the
-rates that applied at the time.
+Run:
+    python app/pay_calculator.py "Level 2" casual sunday 6
+    python app/pay_calculator.py "Level 2" casual sunday 6 --age 18
+    python app/pay_calculator.py "Level 2" casual sunday 6 --date 2026-03-01
+Options: --age N (under 21 gets junior rates), --office (junior office employee),
+--date YYYY-MM-DD (shift date, default today, so past shifts use the old rates).
 """
 
-import sys
+import argparse
 from dataclasses import dataclass
 from datetime import date
 from decimal import ROUND_HALF_UP, Decimal
@@ -20,7 +23,7 @@ AWARD = "MA000009"
 DATA = "data/processed"
 
 # classification_fixed_id for each level in Table 3 (clause 18.1).
-# Fixed IDs stay the same every year; rates don't.
+# Fill these in from Step 1. Fixed IDs stay the same every year; rates don't.
 CLASSIFICATIONS = {
     "Introductory level": 242,
     "Level 1": 243,
@@ -52,7 +55,32 @@ MIN_HOURS = {
     ("full_time", "public_holiday"): (Decimal(4), "29.4(a)"),
     ("part_time", "public_holiday"): (Decimal(4), "29.4(a)"),
 }
+# Junior rates: % of the adult minimum rate by age (clause 18.4).
+JUNIOR_PERCENT = {17: 60, 18: 70, 19: 85, 20: 100}  # Table 5, clause 18.4(a)
+JUNIOR_UNDER_17 = 50
+JUNIOR_OFFICE_PERCENT = {16: 55, 17: 65, 18: 75, 19: 90, 20: 100}  # Table 6, 18.4(b)
+JUNIOR_OFFICE_UNDER_16 = 45
+ADULT_AGE = 21  # junior rates stop at 21 (clause 2, "junior employee")
+
+CASUAL_LOADING = Decimal(25)  # percent, clause 11.1
+DAY_LABEL = {
+    "weekday": "Weekday",
+    "saturday": "Saturday penalty",
+    "sunday": "Sunday penalty",
+    "public_holiday": "Public holiday penalty",
+}
 MAX_CASUAL_SHIFT = Decimal(12)  # clause 11.2(a); beyond this is overtime
+
+
+@dataclass
+class LineItem:
+    """One part of the pay, e.g. the base rate or the casual loading."""
+
+    label: str
+    percent: Decimal  # share of the ordinary rate, e.g. 25 for casual loading
+    hourly: Decimal  # dollars per hour for this part
+    amount: Decimal  # dollars for this part over the paid hours
+    clause: str  # award clause it comes from
 
 
 @dataclass
@@ -64,11 +92,19 @@ class PayResult:
     rates_from: str  # operative_from of the rates used
     hours_worked: Decimal
     hours_paid: Decimal
-    ordinary_rate: Decimal  # minimum hourly rate (Table 3)
+    ordinary_rate: Decimal  # hourly rate before penalties (junior rate if under 21)
+    adult_rate: Decimal  # adult minimum hourly rate for the level (Table 3)
+    age: int | None  # None = adult
+    junior_percent: Decimal | None  # e.g. 70 for an 18-year-old; None = adult
     percent: Decimal  # e.g. 175 for casual Sunday
     hourly_rate: Decimal  # ordinary_rate x percent, rounded to cents
     total: Decimal
     notes: list[str]
+    line_items: list[LineItem]
+    # MAPD record IDs used, so every number can be traced back to its source.
+    classification_id: int  # classification_fixed_id in pay_rates.csv
+    pay_rate_id: str  # base_pay_rate_id in pay_rates.csv
+    penalty_id: int | None  # penalty_fixed_id in penalties.csv (None if unlinked)
 
 
 def money(x) -> Decimal:
@@ -132,14 +168,15 @@ def ordinary_rate(level: str, on: date) -> tuple[Decimal, str, str]:
 
 def penalty_percent(
     employment: str, day: str, base_id: str, on: date
-) -> tuple[Decimal, object]:
+) -> tuple[Decimal, object, int | None]:
     """Percentage of the ordinary rate for this employment type, day and date.
 
-    Returns (percent, FWC calculated dollar value or NaN).
+    Returns (percent, FWC calculated dollar value or NaN, penalty_fixed_id or None).
     """
     pens = load("penalties")
-    group = pens["clause_description"].str.lower()
-    desc = pens["penalty_description"].str.lower().str.strip()
+    # fillna(""): some real rows have no description; treat them as empty text
+    group = pens["clause_description"].fillna("").str.lower()
+    desc = pens["penalty_description"].fillna("").str.lower().str.strip()
     rows = pens[
         group.str.contains(EMPLOYMENT_GROUP[employment], regex=False)
         & group.str.contains("penalty", regex=False)
@@ -153,7 +190,12 @@ def penalty_percent(
     linked = rows[rows["base_pay_rate_id"] == base_id]
     if len(linked):
         row = exactly_one(linked, what)
-        return Decimal(str(row["rate"])), row["penalty_calculated_value"]
+        penalty_id = row["penalty_fixed_id"]
+        return (
+            Decimal(str(row["rate"])),
+            row["penalty_calculated_value"],
+            int(penalty_id) if pd.notna(penalty_id) else None,
+        )
 
     # Some older rows aren't linked. Their percentage is the same for every
     # level, so use it, but skip the dollar cross-check.
@@ -162,7 +204,65 @@ def penalty_percent(
         raise ValueError(f"No row found for {what}")
     if len(percents) > 1:
         raise ValueError(f"Different percentages found for {what}: {sorted(percents)}")
-    return Decimal(str(percents[0])), float("nan")
+    return Decimal(str(percents[0])), float("nan"), None
+
+
+def junior_percent(age: int | None, office: bool) -> tuple[Decimal | None, str]:
+    """Percentage of the adult rate for a junior, and the clause it comes from.
+
+    Returns (None, "") for adults (21 and over, or age not given).
+    """
+    if age is None or age >= ADULT_AGE:
+        return None, ""
+    if office:
+        pct = JUNIOR_OFFICE_UNDER_16 if age < 16 else JUNIOR_OFFICE_PERCENT[age]
+        return Decimal(pct), "18.4(b)"
+    pct = JUNIOR_UNDER_17 if age < 17 else JUNIOR_PERCENT[age]
+    return Decimal(pct), "18.4(a)"
+
+
+def build_line_items(
+    employment: str,
+    day: str,
+    base: Decimal,
+    percent: Decimal,
+    hourly: Decimal,
+    paid: Decimal,
+    total: Decimal,
+    base_label: str = "Base rate",
+    base_clause: str = "18.1",
+) -> list[LineItem]:
+    """Split the pay into base rate, casual loading and day penalty.
+
+    The last line takes whatever is left, so the lines always add up exactly
+    to the hourly rate and the total, even after rounding to cents.
+    """
+    loading_pct = CASUAL_LOADING if employment == "casual" else Decimal(0)
+    loading_hr = money(base * loading_pct / 100)
+    penalty_pct = percent - 100 - loading_pct
+
+    items = [LineItem(base_label, Decimal(100), base, money(base * paid), base_clause)]
+    if loading_pct:
+        items.append(
+            LineItem(
+                "Casual loading",
+                loading_pct,
+                loading_hr,
+                money(loading_hr * paid),
+                "11.1",
+            )
+        )
+    if penalty_pct:
+        items.append(
+            LineItem(DAY_LABEL[day], penalty_pct, Decimal(0), Decimal(0), "29.2")
+        )
+
+    # Make the last line absorb any rounding difference.
+    last = items[-1]
+    others = items[:-1]
+    last.hourly = hourly - sum((i.hourly for i in others), Decimal(0))
+    last.amount = total - sum((i.amount for i in others), Decimal(0))
+    return items
 
 
 def minimum_hours(employment: str, day: str) -> tuple[Decimal, str] | None:
@@ -170,13 +270,24 @@ def minimum_hours(employment: str, day: str) -> tuple[Decimal, str] | None:
 
 
 def calculate(
-    level: str, employment: str, day: str, hours, on: date | str | None = None
+    level: str,
+    employment: str,
+    day: str,
+    hours,
+    on: date | str | None = None,
+    *,
+    age: int | None = None,
+    junior_office: bool = False,
 ) -> PayResult:
     if employment not in EMPLOYMENT_GROUP:
         raise ValueError(f"employment must be one of {', '.join(EMPLOYMENT_GROUP)}")
     if day not in DAY_PATTERN:
         raise ValueError(f"day must be one of {', '.join(DAY_PATTERN)}")
     on = date.fromisoformat(on) if isinstance(on, str) else (on or date.today())
+    if age is not None:
+        age = int(age)
+        if age <= 0:
+            raise ValueError("age must be more than 0")
     hours = Decimal(str(hours))
     if hours <= 0:
         raise ValueError("hours must be more than 0")
@@ -187,52 +298,107 @@ def calculate(
         )
 
     notes: list[str] = []
-    base, base_id, rates_from = ordinary_rate(level, on)
-    percent, fwc_value = penalty_percent(employment, day, base_id, on)
-    hourly = money(base * percent / 100)
+    adult, base_id, rates_from = ordinary_rate(level, on)
+    percent, fwc_value, penalty_id = penalty_percent(employment, day, base_id, on)
 
-    # Cross-check against the FWC's own calculated dollar rate, if it gave one.
-    if pd.notna(fwc_value) and money(fwc_value) != hourly:
+    # Cross-check the ADULT rate against the FWC's own calculated dollar rate.
+    # This proves we picked the right rows, even when we then pay a junior rate.
+    adult_hourly = money(adult * percent / 100)
+    if pd.notna(fwc_value) and money(fwc_value) != adult_hourly:
         raise ValueError(
-            f"Our rate ${hourly} doesn't match the FWC's ${money(fwc_value)}"
+            f"Our rate ${adult_hourly} doesn't match the FWC's ${money(fwc_value)}"
         )
 
-    paid = hours    # start with hours actually worked
+    # Juniors: round the junior hourly rate to the cent FIRST, then apply the
+    # penalty. That's how the award's Schedule B.3 tables are calculated.
+    j_pct, j_clause = junior_percent(age, junior_office)
+    base = money(adult * j_pct / 100) if j_pct is not None else adult
+    hourly = money(base * percent / 100)
+
+    paid = hours
     minimum = minimum_hours(employment, day)
-    if minimum and hours < minimum[0]:  # worked less than the minimum?
-        paid = minimum[0]   # pay the minimum instead
+    if minimum and hours < minimum[0]:
+        paid = minimum[0]
         notes.append(f"Paid the minimum {minimum[0]} hours (clause {minimum[1]})")
 
+    if j_pct is not None:
+        kind = "junior office employee" if junior_office else "junior employee"
+        notes.append(
+            f"Age {age}: {kind} rate, {j_pct}% of ${adult} (clause {j_clause})"
+        )
+
+    total = money(hourly * paid)
     return PayResult(
-        level,
-        employment,
-        day,
-        on,
-        rates_from,
-        hours,
-        paid,
-        base,
-        percent,
-        hourly,
-        money(hourly * paid),
-        notes,
+        level=level,
+        employment=employment,
+        day=day,
+        shift_date=on,
+        rates_from=rates_from,
+        hours_worked=hours,
+        hours_paid=paid,
+        ordinary_rate=base,
+        adult_rate=adult,
+        age=age,
+        junior_percent=j_pct,
+        percent=percent,
+        hourly_rate=hourly,
+        total=total,
+        notes=notes,
+        line_items=build_line_items(
+            employment,
+            day,
+            base,
+            percent,
+            hourly,
+            paid,
+            total,
+            base_label="Junior base rate" if j_pct is not None else "Base rate",
+            base_clause=j_clause or "18.1",
+        ),
+        classification_id=CLASSIFICATIONS[level],
+        pay_rate_id=str(base_id),
+        penalty_id=penalty_id,
+    )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Calculate award pay for one shift.")
+    parser.add_argument("level", help='e.g. "Level 2"')
+    parser.add_argument("employment", choices=list(EMPLOYMENT_GROUP))
+    parser.add_argument("day", choices=list(DAY_PATTERN))
+    parser.add_argument("hours", help="hours worked, e.g. 6 or 6.5")
+    parser.add_argument("--age", type=int, help="age in years (under 21: junior rates)")
+    parser.add_argument("--office", action="store_true", help="junior office employee")
+    parser.add_argument("--date", help="shift date YYYY-MM-DD (default: today)")
+    args = parser.parse_args()
+
+    r = calculate(
+        args.level,
+        args.employment,
+        args.day,
+        args.hours,
+        args.date,
+        age=args.age,
+        junior_office=args.office,
+    )
+    who = f", age {r.age}" if r.age is not None else ""
+    print(f"{r.level}, {r.employment}{who}, {r.day}, {r.hours_worked} hours")
+    print(f"  Shift date {r.shift_date}, using rates in force from {r.rates_from}")
+    for i in r.line_items:
+        print(
+            f"  {i.label:<24}{i.percent:>4}%  ${i.hourly:>6}/hr"
+            f"  x {r.hours_paid} = ${i.amount:>8}  (clause {i.clause})"
+        )
+    print(
+        f"  {'Total':<24}{r.percent:>4}%  ${r.hourly_rate:>6}/hr       = ${r.total:>8}"
+    )
+    for note in r.notes:
+        print(f"  Note: {note}")
+    print(
+        f"  MAPD records: classification {r.classification_id}, "
+        f"pay rate {r.pay_rate_id}, penalty {r.penalty_id}"
     )
 
 
 if __name__ == "__main__":
-    if len(sys.argv) not in (5, 6):
-        sys.exit(
-            'Usage: python app/pay_calculator.py "Level 2" casual sunday 6 [YYYY-MM-DD]'
-        )
-    r = calculate(*sys.argv[1:])
-    print(
-        f"{r.level}, {r.employment}, {r.day}, {r.hours_worked} hours on {r.shift_date}"
-    )
-    print(f"  Using rates in force from {r.rates_from}")
-    print(f"  Ordinary rate: ${r.ordinary_rate}/hour (clause 18.1, Table 3)")
-    print(
-        f"  Rate for this shift: {r.percent}% = ${r.hourly_rate}/hour (clause 29.2, Table 14)"
-    )
-    for note in r.notes:
-        print(f"  Note: {note}")
-    print(f"  Total: ${r.hourly_rate} x {r.hours_paid} hours = ${r.total}")
+    main()

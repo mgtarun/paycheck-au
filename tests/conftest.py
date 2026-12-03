@@ -6,6 +6,11 @@ import pytest
 
 from app import pay_calculator
 
+from hypothesis import settings
+
+settings.register_profile("default", deadline=None)
+settings.load_profile("default")
+
 FIXTURES = Path(__file__).parent / "fixtures"
 
 

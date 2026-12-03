@@ -24,9 +24,7 @@ import sys
 import json
 from bs4 import BeautifulSoup
 
-AWARD = sys.argv[1] if len(sys.argv) > 1 else "MA000009"
-IN_FILE = f"data/raw/{AWARD}.html"
-OUT_FILE = f"data/processed/{AWARD}_chunks.json"
+AWARD = "MA000009"  # default; the command line can override it (see the bottom of the file)
 
 MAX_CHARS = 1500
 
@@ -167,6 +165,12 @@ def to_chunks(sections):
 
 
 if __name__ == "__main__":
+    # Read the award code here, not at import time, so importing this file
+    # (e.g. from tests) never picks up someone else's command line arguments.
+    AWARD = sys.argv[1] if len(sys.argv) > 1 else AWARD
+    IN_FILE = f"data/raw/{AWARD}.html"
+    OUT_FILE = f"data/processed/{AWARD}_chunks.json"
+
     with open(IN_FILE, encoding="utf-8") as f:
         soup = BeautifulSoup(f.read(), "lxml")
 

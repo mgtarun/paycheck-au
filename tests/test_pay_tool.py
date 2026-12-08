@@ -104,3 +104,53 @@ def test_schema_describes_every_field_for_the_agent():
     for name, field in schema["properties"].items():
         assert field.get("description"), f"{name} has no description"
     assert "Level 2" in schema["properties"]["level"]["enum"]
+
+
+# --- start and end times (evening and night loadings) -----------------------------
+
+TIMED = {
+    "level": "Level 2",
+    "employment": "part_time",
+    "day": "weekday",
+    "hours": "4.25",
+    "shift_date": "2026-07-08",
+    "start_time": "17:00",
+    "end_time": "21:15",
+}
+
+
+def test_times_as_an_agent_would_send_them_pay_the_evening_loading():
+    res = calculate_pay(PayRequest.model_validate_json(json.dumps(TIMED)))
+    assert res.total == Decimal("123.94")
+    loading = [line for line in res.lines if line.hours is not None]
+    assert [(line.label, line.hours, line.amount) for line in loading] == [
+        ("Evening loading", Decimal("3"), Decimal("8.85"))
+    ]
+    assert res.sources["loading_base_pay_rate_id"] == "BR89895"
+
+
+def test_no_loading_source_when_there_is_no_loading():
+    req = PayRequest(
+        level="Level 2", employment="casual", day="sunday", hours=6, shift_date=ON
+    )
+    assert "loading_base_pay_rate_id" not in calculate_pay(req).sources
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        {"end_time": None},  # start without end
+        {"start_time": None},  # end without start
+        {"hours": "5"},  # hours don't match 17:00 to 21:15
+        {"start_time": "25:00"},  # not a time
+        {"end_time": "9pm"},  # not 24-hour HH:MM
+    ],
+)
+def test_bad_times_are_rejected(bad):
+    with pytest.raises(ValidationError):
+        PayRequest(**{**TIMED, **bad})
+
+
+def test_evening_pay_survives_a_json_round_trip():
+    res = calculate_pay(PayRequest(**TIMED))
+    assert PayResponse.model_validate_json(res.model_dump_json()) == res

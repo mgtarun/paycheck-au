@@ -1,20 +1,23 @@
 """Calculate award pay for one shift from the MAPD CSVs. Pure Python, no LLM.
 
-Scope: Hospitality award (MA000009), ordinary hours, adult and junior employees.
-Not yet covered: overtime, evening/night penalties, apprentices, allowances,
-managerial and casino gaming staff.
+Scope: Hospitality award (MA000009), ordinary hours, adult and junior employees,
+and evening/night loadings (Monday to Friday) when start and end times are given.
+Not yet covered: overtime, evening/night loadings for juniors, apprentices,
+allowances, managerial and casino gaming staff.
 
 Run:
     python app/pay_calculator.py "Level 2" casual sunday 6
     python app/pay_calculator.py "Level 2" casual sunday 6 --age 18
     python app/pay_calculator.py "Level 2" casual sunday 6 --date 2026-03-01
+    python app/pay_calculator.py "Level 2" part_time weekday 4.25 --start 17:00 --end 21:15
 Options: --age N (under 21 gets junior rates), --office (junior office employee),
---date YYYY-MM-DD (shift date, default today, so past shifts use the old rates).
+--date YYYY-MM-DD (shift date, default today, so past shifts use the old rates),
+--start HH:MM --end HH:MM (needed for evening and night loadings).
 """
 
 import argparse
 from dataclasses import dataclass
-from datetime import date
+from datetime import date, time
 from decimal import ROUND_HALF_UP, Decimal
 
 import pandas as pd
@@ -71,6 +74,17 @@ DAY_LABEL = {
 }
 MAX_CASUAL_SHIFT = Decimal(12)  # clause 11.2(a); beyond this is overtime
 
+# Evening and night loadings, Monday to Friday only (clause 29.2, Table 14).
+# They are fixed dollar amounts per hour or part hour, added on top of the day's
+# rate. The MAPD data has no rows for them, so we work them out: 10% and 15% of
+# the "standard hourly rate" (the Level 4 adult rate). From 1 July 2026 that gives
+# the $2.95 and $4.42 printed in Table 14.
+STANDARD_RATE_LEVEL = "Level 4"
+EVENING_PERCENT = Decimal(10)  # 7.00 pm to midnight
+NIGHT_PERCENT = Decimal(15)  # midnight to 7.00 am
+EVENING_FROM = 19 * 60  # minutes after midnight
+NIGHT_UNTIL = 7 * 60
+
 
 @dataclass
 class LineItem:
@@ -81,6 +95,7 @@ class LineItem:
     hourly: Decimal  # dollars per hour for this part
     amount: Decimal  # dollars for this part over the paid hours
     clause: str  # award clause it comes from
+    hours: Decimal | None = None  # hours this part covers, if not all the paid hours
 
 
 @dataclass
@@ -105,6 +120,7 @@ class PayResult:
     classification_id: int  # classification_fixed_id in pay_rates.csv
     pay_rate_id: str  # base_pay_rate_id in pay_rates.csv
     penalty_id: int | None  # penalty_fixed_id in penalties.csv (None if unlinked)
+    loading_rate_id: str | None = None  # Level 4 base_pay_rate_id behind the loadings
 
 
 def money(x) -> Decimal:
@@ -265,6 +281,66 @@ def build_line_items(
     return items
 
 
+def shift_minutes(start: time, end: time) -> int:
+    """Length of a shift in minutes. An end at or before the start means past midnight."""
+    s = start.hour * 60 + start.minute
+    e = end.hour * 60 + end.minute
+    return (e - s) % 1440 or 1440
+
+
+def window_minutes(start: time, end: time) -> tuple[int, int]:
+    """Minutes worked in the evening window (7pm to midnight) and the night window
+    (midnight to 7am). A shift past midnight counts the time after midnight as night."""
+    s = start.hour * 60 + start.minute
+    e = s + shift_minutes(start, end)   # can go past 1440 for overnight shifts
+
+    def overlap(a: int, b: int) -> int:
+        return max(0, min(e, b) - max(s, a))
+
+    evening = overlap(EVENING_FROM, 1440)   # 7pm to midnight
+    night = overlap(0, NIGHT_UNTIL) + overlap(1440, 1440 + NIGHT_UNTIL)
+    return evening, night
+
+
+def part_hours(minutes: int) -> int:
+    """Hours to pay a loading for: every hour or part of an hour (clause 29.2)."""
+    return -(-minutes // 60)    # 135 minutes gives -(-135 // 60) = -(-3) = 3
+
+
+def shift_loadings(
+    start: time, end: time, on: date
+) -> tuple[list[LineItem], list[str], str | None]:
+    """Evening and night loading lines for a Monday to Friday shift.
+
+    Returns (line items, notes, base_pay_rate_id of the standard rate used).
+    Returns nothing if no time was worked between 7pm and 7am.
+    """
+    evening_min, night_min = window_minutes(start, end)
+    if not (evening_min or night_min):
+        return [], [], None
+
+    standard, rate_id, _ = ordinary_rate(STANDARD_RATE_LEVEL, on)
+    items: list[LineItem] = []
+    notes: list[str] = []
+    windows = (
+        ("Evening loading", evening_min, EVENING_PERCENT, "7pm and midnight"),
+        ("Night loading", night_min, NIGHT_PERCENT, "midnight and 7am"),
+    )
+    for label, minutes, percent, window in windows:
+        if not minutes:
+            continue
+        per_hour = money(standard * percent / 100)
+        hours = Decimal(part_hours(minutes))
+        items.append(
+            LineItem(label, Decimal(0), per_hour, money(per_hour * hours), "29.2", hours)
+        )
+        notes.append(
+            f"{label}: {minutes} minutes worked between {window}, paid as "
+            f"{hours} hours (every hour or part hour, clause 29.2)"
+        )
+    return items, notes, str(rate_id)
+
+
 def minimum_hours(employment: str, day: str) -> tuple[Decimal, str] | None:
     return MIN_HOURS.get((employment, day)) or MIN_HOURS.get((employment, "any"))
 
@@ -278,6 +354,8 @@ def calculate(
     *,
     age: int | None = None,
     junior_office: bool = False,
+    start: time | None = None,
+    end: time | None = None,
 ) -> PayResult:
     if employment not in EMPLOYMENT_GROUP:
         raise ValueError(f"employment must be one of {', '.join(EMPLOYMENT_GROUP)}")
@@ -296,6 +374,22 @@ def calculate(
             "Casual shifts over 12 hours include overtime (clause 11.4), "
             "which v1 doesn't calculate"
         )
+    if (start is None) != (end is None):
+        raise ValueError("Give both start and end times, or neither")
+    if start is not None and end is not None:
+        minutes = shift_minutes(start, end)
+        if Decimal(minutes) / 60 != hours:
+            raise ValueError(
+                f"{hours} hours doesn't match {start:%H:%M} to {end:%H:%M} "
+                f"({minutes // 60}h{minutes % 60:02d}m)"
+            )
+        if day == "weekday" and on.weekday() >= 5:
+            raise ValueError(f"{on} is a weekend, but day is 'weekday'")
+        if end <= start and not (day == "weekday" and on.weekday() <= 3):
+            raise ValueError(
+                "Shifts past midnight are only supported on Monday to Thursday "
+                "nights; after midnight on other days a different day rate applies"
+            )
 
     notes: list[str] = []
     adult, base_id, rates_from = ordinary_rate(level, on)
@@ -327,7 +421,20 @@ def calculate(
             f"Age {age}: {kind} rate, {j_pct}% of ${adult} (clause {j_clause})"
         )
 
-    total = money(hourly * paid)
+    # Evening and night loadings: Monday to Friday ordinary days only. On a public
+    # holiday the higher public holiday rate applies instead (clause 29.3).
+    loading_items: list[LineItem] = []
+    loading_rate_id = None
+    if start is not None and end is not None and day == "weekday":
+        loading_items, loading_notes, loading_rate_id = shift_loadings(start, end, on)
+        if loading_items and j_pct is not None:
+            raise ValueError(
+                "Evening and night loadings for junior employees aren't supported yet"
+            )
+        notes.extend(loading_notes)
+
+    ordinary_total = money(hourly * paid)
+    total = ordinary_total + sum((i.amount for i in loading_items), Decimal(0))
     return PayResult(
         level=level,
         employment=employment,
@@ -351,13 +458,15 @@ def calculate(
             percent,
             hourly,
             paid,
-            total,
+            ordinary_total,
             base_label="Junior base rate" if j_pct is not None else "Base rate",
             base_clause=j_clause or "18.1",
-        ),
+        )
+        + loading_items,
         classification_id=CLASSIFICATIONS[level],
         pay_rate_id=str(base_id),
         penalty_id=penalty_id,
+        loading_rate_id=loading_rate_id,
     )
 
 
@@ -370,6 +479,8 @@ def main() -> None:
     parser.add_argument("--age", type=int, help="age in years (under 21: junior rates)")
     parser.add_argument("--office", action="store_true", help="junior office employee")
     parser.add_argument("--date", help="shift date YYYY-MM-DD (default: today)")
+    parser.add_argument("--start", help="shift start HH:MM (for evening/night loadings)")
+    parser.add_argument("--end", help="shift end HH:MM (for evening/night loadings)")
     args = parser.parse_args()
 
     r = calculate(
@@ -380,18 +491,30 @@ def main() -> None:
         args.date,
         age=args.age,
         junior_office=args.office,
+        start=time.fromisoformat(args.start) if args.start else None,
+        end=time.fromisoformat(args.end) if args.end else None,
     )
     who = f", age {r.age}" if r.age is not None else ""
     print(f"{r.level}, {r.employment}{who}, {r.day}, {r.hours_worked} hours")
     print(f"  Shift date {r.shift_date}, using rates in force from {r.rates_from}")
     for i in r.line_items:
+        if i.hours is not None:  # a loading: dollars per hour, for some of the hours
+            print(
+                f"  {i.label:<24}     ${i.hourly:>6}/hr"
+                f"  x {i.hours} = ${i.amount:>8}  (clause {i.clause})"
+            )
+        else:
+            print(
+                f"  {i.label:<24}{i.percent:>4}%  ${i.hourly:>6}/hr"
+                f"  x {r.hours_paid} = ${i.amount:>8}  (clause {i.clause})"
+            )
+    if any(i.hours is not None for i in r.line_items):
+        print(f"  {'Total':<24}{'':>5}                        = ${r.total:>8}")
+    else:
         print(
-            f"  {i.label:<24}{i.percent:>4}%  ${i.hourly:>6}/hr"
-            f"  x {r.hours_paid} = ${i.amount:>8}  (clause {i.clause})"
+            f"  {'Total':<24}{r.percent:>4}%  ${r.hourly_rate:>6}/hr"
+            f"       = ${r.total:>8}"
         )
-    print(
-        f"  {'Total':<24}{r.percent:>4}%  ${r.hourly_rate:>6}/hr       = ${r.total:>8}"
-    )
     for note in r.notes:
         print(f"  Note: {note}")
     print(

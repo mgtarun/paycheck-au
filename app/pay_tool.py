@@ -11,13 +11,19 @@ Try it:
 """
 
 import json
-from datetime import date
+from datetime import date, time
 from decimal import Decimal
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from app.pay_calculator import CLASSIFICATIONS, DAY_PATTERN, EMPLOYMENT_GROUP, calculate
+from app.pay_calculator import (
+    CLASSIFICATIONS,
+    DAY_PATTERN,
+    EMPLOYMENT_GROUP,
+    calculate,
+    shift_minutes,
+)
 
 # The allowed values come from the calculator's own settings, so the two can't drift apart.
 Level = Literal[tuple(CLASSIFICATIONS)]  # "Introductory level", "Level 1" ... "Level 6"
@@ -60,6 +66,30 @@ class PayRequest(BaseModel):
         description="True only for junior clerical/office employees, who use a "
         "different junior table (clause 18.4(b)).",
     )
+    start_time: time | None = Field(
+        default=None,
+        description="Shift start, 24-hour HH:MM, e.g. 17:00. Needed to pay the "
+        "evening and night loadings (Monday to Friday, 7pm to 7am, clause 29.2). "
+        "Give both start_time and end_time, or neither.",
+    )
+    end_time: time | None = Field(
+        default=None,
+        description="Shift end, 24-hour HH:MM, e.g. 21:15. An end before the start "
+        "means the shift runs past midnight (Monday to Thursday nights only).",
+    )
+
+    @model_validator(mode="after")
+    def check_times(self):
+        if (self.start_time is None) != (self.end_time is None):
+            raise ValueError("Give both start_time and end_time, or neither")
+        if self.start_time is not None and self.end_time is not None:
+            minutes = shift_minutes(self.start_time, self.end_time)
+            if Decimal(minutes) / 60 != self.hours:
+                raise ValueError(
+                    f"hours ({self.hours}) doesn't match {self.start_time:%H:%M} to "
+                    f"{self.end_time:%H:%M} ({minutes // 60}h{minutes % 60:02d}m)"
+                )
+        return self
 
 
 class PayLine(BaseModel):
@@ -72,6 +102,11 @@ class PayLine(BaseModel):
     hourly: Decimal = Field(description="Dollars per hour for this part.")
     amount: Decimal = Field(description="Dollars for this part over the paid hours.")
     clause: str = Field(description="Award clause this part comes from.")
+    hours: Decimal | None = Field(
+        default=None,
+        description="Hours this part covers, when it isn't all the paid hours "
+        "(e.g. the hours that get the evening loading).",
+    )
 
 
 class PayResponse(BaseModel):
@@ -107,7 +142,16 @@ def calculate_pay(request: PayRequest) -> PayResponse:
         request.shift_date,
         age=request.age,
         junior_office=request.junior_office,
+        start=request.start_time,
+        end=request.end_time,
     )
+    sources: dict[str, int | str | None] = {
+        "classification_fixed_id": r.classification_id,
+        "base_pay_rate_id": r.pay_rate_id,
+        "penalty_fixed_id": r.penalty_id,
+    }
+    if r.loading_rate_id:  # the Level 4 rate the evening/night loadings come from
+        sources["loading_base_pay_rate_id"] = r.loading_rate_id
     return PayResponse(
         award="MA000009",
         level=r.level,
@@ -127,15 +171,12 @@ def calculate_pay(request: PayRequest) -> PayResponse:
                 hourly=i.hourly,
                 amount=i.amount,
                 clause=i.clause,
+                hours=i.hours,
             )
             for i in r.line_items
         ],
         notes=r.notes,
-        sources={
-            "classification_fixed_id": r.classification_id,
-            "base_pay_rate_id": r.pay_rate_id,
-            "penalty_fixed_id": r.penalty_id,
-        },
+        sources=sources,
     )
 
 

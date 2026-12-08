@@ -5,14 +5,13 @@
 
 The expected amounts in evals/golden_pay.jsonl come from the award (Schedule B,
 Table 13, Table 14), never from the calculator. Rows with "supported": false need
-Stage 4b features (evening/night loadings, overtime), so they are expected to miss
-until those are built.
+features that are not built yet (overtime), so they are expected to miss until then.
 """
 
 import argparse
 import json
 from collections import defaultdict
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from pathlib import Path
 
@@ -38,8 +37,9 @@ def shift_hours(shift: dict) -> Decimal:
 def run_scenario(row: dict) -> tuple[Decimal, Decimal]:
     """Price each shift on its own through the tool. Returns (total, hours_paid).
 
-    Stage 4b will replace this with one call that takes all the shifts and the
-    start/end times, so evening, night and overtime can be priced.
+    Start and end times are passed so evening and night loadings are paid. A later
+    stage will replace this with one call that takes all the shifts, so overtime
+    across shifts can be priced.
     """
     total, paid = Decimal(0), Decimal(0)
     for s in row["shifts"]:
@@ -50,6 +50,8 @@ def run_scenario(row: dict) -> tuple[Decimal, Decimal]:
                 day=s["day"],
                 hours=shift_hours(s),
                 shift_date=date.fromisoformat(s["date"]),
+                start_time=time.fromisoformat(s["start"]),
+                end_time=time.fromisoformat(s["end"]),
                 age=row.get("age"),
                 junior_office=row.get("junior_office", False),
             )
@@ -96,7 +98,7 @@ def main() -> None:
     print(f"\n{len(golden)} scenarios, expected amounts from the award\n")
     print("| Set | Exact matches |\n|---|---|")
     print(f"| Supported now | {ok_supported}/{n_supported} |")
-    print(f"| All (incl. Stage 4b) | {ok_all}/{len(golden)} |")
+    print(f"| All (incl. overtime, not built yet) | {ok_all}/{len(golden)} |")
     print("\n| Category | Exact matches |\n|---|---|")
     for cat, (ok, n) in by_cat.items():
         print(f"| {cat} | {ok}/{n} |")

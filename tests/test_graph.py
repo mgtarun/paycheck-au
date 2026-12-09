@@ -95,13 +95,17 @@ def test_pay_question_with_missing_facts_asks_the_user(fake):
 
 
 def test_calculator_refusal_is_explained(fake):
+    # Junior overtime is still refused by the calculator (adult casual overtime is supported).
+    fake(G.Facts(intent="pay_calculation", level="Level 2", employment="casual",
+                 day="weekday", hours=13, age=18))
+    out = G.ask("I'm 18, Level 2 casual, worked 13 hours on Monday")
+    assert "pay" not in out
+
+def test_casual_overtime_is_calculated(fake):
     fake(G.Facts(intent="pay_calculation", level="Level 2", employment="casual",
                  day="weekday", hours=13))
     out = G.ask("Level 2 casual, worked 13 hours on Monday")
-    assert "pay" not in out
-    assert "couldn't calculate" in out["answer"]
-    assert "12 hours" in out["answer"]
-
+    assert out["pay"].total > 0
 
 # ---------- routing alone ----------
 @pytest.mark.parametrize("facts, route", [

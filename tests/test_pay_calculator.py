@@ -86,7 +86,7 @@ def test_part_hours():
     "args",
     [
         ("Level 2", "casual", "sunday", 0),  # no hours
-        ("Level 2", "casual", "sunday", 13),  # overtime, not supported yet
+        ("Level 2", "casual", "sunday", 25),  # longer than a day
         ("Level 9", "casual", "sunday", 6),  # unknown level
         ("Level 2", "contractor", "sunday", 6),  # unknown employment type
         ("Level 2", "casual", "funday", 6),  # unknown day

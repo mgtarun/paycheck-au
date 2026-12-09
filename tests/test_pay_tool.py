@@ -154,3 +154,35 @@ def test_bad_times_are_rejected(bad):
 def test_evening_pay_survives_a_json_round_trip():
     res = calculate_pay(PayRequest(**TIMED))
     assert PayResponse.model_validate_json(res.model_dump_json()) == res
+
+
+# --- casual overtime ---------------------------------------------------------------
+
+OVERTIME = {
+    "level": "Level 2",
+    "employment": "casual",
+    "day": "saturday",
+    "hours": "13",
+    "shift_date": "2026-07-04",
+}
+
+
+def test_overtime_comes_back_as_its_own_line_with_hours_and_sources():
+    res = calculate_pay(PayRequest.model_validate_json(json.dumps(OVERTIME)))
+    assert res.total == Decimal("541.60")
+    assert res.hours_paid == 13
+    overtime = [line for line in res.lines if line.label.startswith("Overtime")]
+    assert [(line.hours, line.hourly, line.percent) for line in overtime] == [
+        (Decimal("1"), Decimal("54.16"), Decimal("200"))
+    ]
+    assert res.sources["overtime_weekend_penalty_fixed_id"] == 5654
+
+
+def test_overtime_survives_a_json_round_trip():
+    res = calculate_pay(PayRequest(**OVERTIME))
+    assert PayResponse.model_validate_json(res.model_dump_json()) == res
+
+
+def test_junior_overtime_is_refused_by_the_calculator():
+    with pytest.raises(ValueError, match="junior"):
+        calculate_pay(PayRequest(**OVERTIME, age=18))

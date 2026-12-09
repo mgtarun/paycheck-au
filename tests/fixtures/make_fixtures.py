@@ -35,12 +35,18 @@ def main() -> None:
     ids = [*CLASSIFICATIONS.values(), CASINO_LEVEL_2]
     pay = keep_recent_years(pay[pay["classification_fixed_id"].isin(ids)])
 
-    # Penalties: adult ordinary and penalty rates, including casino rows
-    # (to prove the filter excludes them). Duplicates are kept on purpose,
-    # because the real file has them too.
+    # Penalties: adult ordinary and penalty rates plus adult overtime rates,
+    # including casino rows (to prove the filters exclude them). Duplicates are
+    # kept on purpose, because the real file has them too.
     pen = pd.read_csv(SOURCE / f"{AWARD}_penalties.csv")
-    group = pen["clause_description"].str.lower()
-    pen = pen[group.str.startswith("adult") & group.str.contains("ordinary and penalty")]
+    group = pen["clause_description"].fillna("").str.lower()
+    pen = pen[
+        group.str.startswith("adult")
+        & (
+            group.str.contains("ordinary and penalty")
+            | group.str.contains("overtime rates")
+        )
+    ]
     pen = keep_recent_years(pen)
 
     pay.to_csv(OUT / f"{AWARD}_pay_rates.csv", index=False)

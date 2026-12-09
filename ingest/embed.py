@@ -16,6 +16,11 @@ log = logging.getLogger(__name__)
 PAYLOAD_FIELDS = ("award", "clause", "parent_clause", "title", "part", "text")
 
 
+def is_schedule(clause: str) -> bool:
+    """Main clauses start with a digit (28.1); Schedules don't (B.3, Schedule J)."""
+    return not clause[:1].isdigit()
+
+
 def ensure_collection(dim: int) -> None:
     client = get_client()
     if client.collection_exists(config.COLLECTION):
@@ -44,7 +49,8 @@ def build(award: str) -> int:
         models.PointStruct(
             id=str(uuid.uuid5(uuid.NAMESPACE_URL, f"{award}-{c['clause']}-{i}")),
             vector={"dense": d, "sparse": s},
-            payload={f: str(c.get(f) or "") for f in PAYLOAD_FIELDS},
+            payload={**{f: str(c.get(f) or "") for f in PAYLOAD_FIELDS},
+                     "is_schedule": is_schedule(c["clause"])},
         )
         for i, (c, d, s) in enumerate(zip(chunks, dense, sparse))
     ])
@@ -54,6 +60,8 @@ def build(award: str) -> int:
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(levelname)s %(message)s")
+    for noisy in ("httpx", "httpcore", "huggingface_hub"):
+        logging.getLogger(noisy).setLevel(logging.WARNING)
     p = argparse.ArgumentParser(description="Build the Qdrant index for an award")
     p.add_argument("award", help="award code, e.g. MA000009")
     n = build(p.parse_args().award)

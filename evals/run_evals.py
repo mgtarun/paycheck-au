@@ -5,19 +5,21 @@
 """
 import argparse
 import json
+import logging
 import time
 from collections import defaultdict
 
 from app import config
-from app.retriever import get_client, search
+from app.retriever import encode_query, get_client, search
 
 GOLDEN = config.ROOT / "evals" / "golden_rules.jsonl"
-CONFIGS = [  # (name, mode, rerank)
-    ("dense", "dense", False),
-    ("sparse (BM25)", "sparse", False),
-    ("hybrid (RRF)", "hybrid", False),
-    ("dense + rerank", "dense", True),
-    ("hybrid + rerank", "hybrid", True),
+CONFIGS = [  # (name, mode, rerank, schedules)
+    ("dense, with schedules", "dense", False, True),
+    ("dense", "dense", False, False),
+    ("sparse (BM25)", "sparse", False, False),
+    ("hybrid (RRF)", "hybrid", False, False),
+    ("dense + rerank", "dense", True, False),
+    ("hybrid + rerank", "hybrid", True, False),
 ]
 
 
@@ -30,13 +32,13 @@ def expected(g) -> set[str]:
     return set(c) if isinstance(c, list) else {c}
 
 
-def run(golden, award, k, mode, rerank, verbose):
+def run(golden, award, k, mode, rerank, schedules, verbose):
     """Returns overall recall, MRR, p50 latency and recall per question type."""
     hits, rr, times = 0, 0.0, []
     by_type = defaultdict(lambda: [0, 0])          # type -> [hits, total]
     for g in golden:
         t = time.perf_counter()
-        res = search(g["q"], k=k, award=award, mode=mode, rerank=rerank)
+        res = search(g["q"], k=k, award=award, mode=mode, rerank=rerank, schedules=schedules)
         times.append(time.perf_counter() - t)
         found = [h.parent_clause for h in res]
         want = expected(g)
@@ -59,15 +61,17 @@ def main() -> None:
     p.add_argument("--award", default="MA000009")
     p.add_argument("-k", type=int, default=config.TOP_K)
     a = p.parse_args()
+    logging.basicConfig(level=logging.WARNING)
 
     golden = load_golden()
     search("warm up", award=a.award, mode="hybrid", rerank=True)   # load models before timing
 
     rows = []
-    for name, mode, rerank in CONFIGS:
+    for name, mode, rerank, schedules in CONFIGS:
+        encode_query.cache_clear()   # fair latency: every config pays for its own embedding calls
         if a.verbose:
             print(f"\n{name}")
-        rows.append((name, *run(golden, a.award, a.k, mode, rerank, a.verbose)))
+        rows.append((name, *run(golden, a.award, a.k, mode, rerank, schedules, a.verbose)))
 
     types = sorted({g.get("type", "plain") for g in golden})
     print(f"\n{len(golden)} questions, award {a.award}\n")

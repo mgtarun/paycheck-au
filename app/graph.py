@@ -23,7 +23,7 @@ from pydantic import BaseModel, Field, ValidationError
 
 from app import config
 from app.pay_tool import Day, Employment, Level, PayRequest, PayResponse, calculate_pay
-from app.retriever import Hit, search
+from app.retriever import Hit, get_client, search
 
 log = logging.getLogger(__name__)
 
@@ -212,10 +212,14 @@ def main() -> None:
     p.add_argument("--award", default=config.DEFAULT_AWARD)
     a = p.parse_args()
 
-    result = ask(a.question, a.award)
-    print("\n" + result["answer"])
-    if result.get("hits"):
-        print("\nSources: " + ", ".join(f"clause {h.clause}" for h in result["hits"]))
+    try:
+        result = ask(a.question, a.award)
+        print("\n" + result["answer"])
+        if result.get("hits"):
+            clauses = dict.fromkeys(h.clause for h in result["hits"])   # dedupe, keep order
+            print("\nSources: " + ", ".join(f"clause {c}" for c in clauses))
+    finally:
+        get_client().close()   # close cleanly, avoids the QdrantClient.__del__ error at exit
 
 
 if __name__ == "__main__":

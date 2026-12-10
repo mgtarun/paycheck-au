@@ -152,6 +152,8 @@ def calculate_pay(request: PayRequest) -> PayResponse:
     }
     if r.loading_rate_id:  # the Level 4 rate the evening/night loadings come from
         sources["loading_base_pay_rate_id"] = r.loading_rate_id
+    for kind, penalty_id in r.overtime_ids.items():  # one per overtime rate used
+        sources[f"overtime_{kind}_penalty_fixed_id"] = penalty_id
     return PayResponse(
         award="MA000009",
         level=r.level,

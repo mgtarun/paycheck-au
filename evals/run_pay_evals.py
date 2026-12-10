@@ -4,8 +4,9 @@
     python -m evals.run_pay_evals -v     # plus every scenario
 
 The expected amounts in evals/golden_pay.jsonl come from the award (Schedule B,
-Table 13, Table 14), never from the calculator. Rows with "supported": false need
-features that are not built yet (overtime), so they are expected to miss until then.
+Table 13, Table 14), never from the calculator. Rows with "supported": false are for
+features that are not built yet, so they are expected to miss until then. At the
+moment every row is supported.
 """
 
 import argparse
@@ -98,7 +99,7 @@ def main() -> None:
     print(f"\n{len(golden)} scenarios, expected amounts from the award\n")
     print("| Set | Exact matches |\n|---|---|")
     print(f"| Supported now | {ok_supported}/{n_supported} |")
-    print(f"| All (incl. overtime, not built yet) | {ok_all}/{len(golden)} |")
+    print(f"| All | {ok_all}/{len(golden)} |")
     print("\n| Category | Exact matches |\n|---|---|")
     for cat, (ok, n) in by_cat.items():
         print(f"| {cat} | {ok}/{n} |")

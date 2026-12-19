@@ -11,6 +11,7 @@ from qdrant_client import models
 
 from app import config
 from app.retriever import award_filter, encode_dense, encode_sparse, get_client
+from ingest.enrich import chunk_key, load_keywords
 
 log = logging.getLogger(__name__)
 PAYLOAD_FIELDS = ("award", "clause", "parent_clause", "title", "part", "text")
@@ -19,6 +20,13 @@ PAYLOAD_FIELDS = ("award", "clause", "parent_clause", "title", "part", "text")
 def is_schedule(clause: str) -> bool:
     """Main clauses start with a digit (28.1); Schedules don't (B.3, Schedule J)."""
     return not clause[:1].isdigit()
+
+
+def search_text(chunk: dict, keywords: dict[str, dict]) -> str:
+    """What gets embedded: the chunk plus its search keywords (from ingest/enrich.py).
+    Only used to FIND the clause; the stored payload text stays the original."""
+    kw = keywords.get(chunk_key(chunk["text"]), {}).get("keywords")
+    return f"Search keywords: {', '.join(kw)}\n{chunk['text']}" if kw else chunk["text"]
 
 
 def ensure_collection(dim: int) -> None:
@@ -39,7 +47,12 @@ def build(award: str) -> int:
     if bad:
         raise ValueError(f"{len(bad)} chunks missing text or clause, e.g. index {bad[0]}")
 
-    texts = [c["text"] for c in chunks]
+    keywords = load_keywords(award)
+    texts = [search_text(c, keywords) for c in chunks]
+    missing = sum(1 for c in chunks if chunk_key(c["text"]) not in keywords)
+    if missing:
+        log.warning("%d of %d chunks have no keywords; run: python -m ingest.enrich %s",
+                    missing, len(chunks), award)
     dense, sparse = encode_dense(texts), encode_sparse(texts)
 
     ensure_collection(len(dense[0]))

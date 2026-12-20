@@ -21,7 +21,7 @@ QDRANT_LOCAL_PATH = DATA_DIR / "qdrant"
 
 TOP_K = int(os.getenv("TOP_K", "4"))
 FETCH_K = int(os.getenv("FETCH_K", "20"))      # candidates per search before fusion / rerank
-SEARCH_MODE = os.getenv("SEARCH_MODE", "hybrid")          # dense | sparse | hybrid
+SEARCH_MODE = os.getenv("SEARCH_MODE", "dense")          # dense | sparse | hybrid
 RERANK = os.getenv("RERANK", "false").lower() == "true"
 # Schedules are appendices (rate tables, classification definitions). The rules live in the main
 # clauses, so award questions skip them by default. Pay numbers come from the calculator, not here.
@@ -36,4 +36,7 @@ EMBED_API_MODEL = os.getenv("EMBED_API_MODEL", "baai/bge-m3")
 # LLM
 GROQ_API_KEY = os.getenv("GROQ_API_KEY")
 LLM_MODEL = os.getenv("LLM_MODEL", "openai/gpt-oss-120b")
+# offline keyword enrichment (ingest/enrich.py): a separate model, so a big batch job never
+# uses up the daily token limit of the model the app answers with
+ENRICH_MODEL = os.getenv("ENRICH_MODEL", "openai/gpt-oss-20b")
 DEFAULT_AWARD = os.getenv("DEFAULT_AWARD", "MA000009")

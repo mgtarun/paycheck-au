@@ -7,6 +7,8 @@
 
 The LLM only reads the question (supervisor) and explains clauses (answer).
 Routing is plain code, and every dollar figure comes from the pay calculator.
+Shift times ("5pm to 11pm") are turned into hours by code, never by the LLM, so evening
+and night loadings (clause 29.2) are paid on exactly the right hours.
 
 CLI:  python -m app.graph "when does overtime start"
 """
@@ -14,6 +16,10 @@ from __future__ import annotations
 
 import argparse
 import logging
+import re
+from datetime import date, datetime, time, timedelta
+from zoneinfo import ZoneInfo
+from decimal import Decimal
 from functools import lru_cache
 from typing import Literal, Optional, TypedDict
 
@@ -22,6 +28,7 @@ from langgraph.graph import END, START, StateGraph
 from pydantic import BaseModel, Field, ValidationError
 
 from app import config
+from app.pay_calculator import shift_minutes
 from app.pay_tool import Day, Employment, Level, PayRequest, PayResponse, calculate_pay
 from app.retriever import Hit, get_client, search
 
@@ -37,8 +44,15 @@ REQUIRED_FOR_PAY = {
     "level": "your classification level (for example Level 2)",
     "employment": "whether you are casual, part time or full time",
     "day": "which day you worked (a weekday, Saturday, Sunday or a public holiday)",
-    "hours": "how many hours you worked",
+    "hours": "how many hours you worked (or your start and end times)",
 }
+
+TIME_FORMAT = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")   # 24-hour HH:MM
+DAY_NAMES = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+DayName = Literal["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+ASK_DAY_NAME = "which day of the week the shift started (shifts past midnight are paid by day)"
+LOADING_HINT = ("If any of these hours were between 7pm and 7am, tell me your start and end "
+                "times: evening and night loadings may apply (clause 29.2).")
 
 
 # ---------- state ----------
@@ -56,8 +70,14 @@ class Facts(BaseModel):
     level: Optional[Level] = Field(None, description="classification level, e.g. 'Level 2'")
     employment: Optional[Employment] = None
     day: Optional[Day] = Field(None, description="'weekday' means Monday to Friday")
+    day_name: Optional[DayName] = Field(
+        None, description="the day of the week, only if the user names it, e.g. 'tuesday'")
     hours: Optional[float] = Field(None, gt=0, le=24, description="hours worked in the shift")
     age: Optional[int] = Field(None, ge=1, le=120, description="only if the user says their age")
+    start_time: Optional[str] = Field(
+        None, description="shift start as 24-hour HH:MM, e.g. '17:00' for 5pm. Only if the user says it")
+    end_time: Optional[str] = Field(
+        None, description="shift end as 24-hour HH:MM, e.g. '23:30' for 11:30pm. Only if the user says it")
 
 
 class State(TypedDict, total=False):
@@ -67,6 +87,7 @@ class State(TypedDict, total=False):
     hits: list[Hit]
     pay: PayResponse
     pay_error: str
+    notes: list[str]        # extra lines for the pay answer, written by code
     answer: str
 
 
@@ -84,11 +105,15 @@ def supervisor(state: State) -> State:
     extractor = get_llm().with_structured_output(Facts)
     facts = extractor.invoke([
         SystemMessage("Read a worker's question about Australian award pay and fill in the facts. "
-                      "Only fill a field if the question says it. Do not guess."),
+                      "Only fill a field if the question says it. Do not guess. "
+                      "Write shift times in 24-hour HH:MM (5pm is 17:00, midnight is 00:00). "
+                      "If the user names a day of the week, fill day_name too. "
+                      "Do not work out hours from times yourself."),
         HumanMessage(state["question"]),
     ])
+    facts, notes = resolve_times(resolve_day(facts))
     log.info("facts: %s", facts)
-    return {"facts": facts, "award": state.get("award") or config.DEFAULT_AWARD}
+    return {"facts": facts, "notes": notes, "award": state.get("award") or config.DEFAULT_AWARD}
 
 
 def award_rag(state: State) -> State:
@@ -121,8 +146,11 @@ def answer(state: State) -> State:
 def pay_calculator(state: State) -> State:
     f = state["facts"]
     try:
+        start, end = parse_time(f.start_time), parse_time(f.end_time)
+        hours = (Decimal(shift_minutes(start, end)) / 60) if start and end else Decimal(str(f.hours))
         request = PayRequest(level=f.level, employment=f.employment, day=f.day,
-                             hours=f.hours, age=f.age)
+                             hours=hours, age=f.age, start_time=start, end_time=end,
+                             shift_date=shift_date(f))
         return {"pay": calculate_pay(request)}
     except (ValidationError, ValueError) as e:
         # A rule the calculator can't handle (e.g. casual shift over 12 hours).
@@ -136,21 +164,25 @@ def pay_answer(state: State) -> State:
     if state.get("pay_error"):
         return {"answer": f"I couldn't calculate this shift: {state['pay_error']}\n\n{DISCLAIMER}"}
 
-    p = state["pay"]
+    p, f = state["pay"], state["facts"]
     who = f", age {p.age}" if p.age is not None else ""
-    lines = [f"{p.level}, {p.employment.replace('_', ' ')}{who}, {p.day.replace('_', ' ')}, "
-             f"{p.hours_worked} hours (rates in force from {p.rates_from}):", ""]
+    when = f", {f.start_time} to {f.end_time}" if f.start_time and f.end_time else ""
+    lines = [f"{p.level}, {p.employment.replace('_', ' ')}{who}, {p.day.replace('_', ' ')}{when}, "
+             f"{fmt_hours(p.hours_worked)} hours (rates in force from {p.rates_from}):", ""]
     for line in p.lines:
-        lines.append(f"* {line.label}: ${line.hourly}/hr x {p.hours_paid} hrs = ${line.amount} "
+        hrs = line.hours if line.hours is not None else p.hours_paid   # loadings cover part of a shift
+        lines.append(f"* {line.label}: ${line.hourly}/hr x {fmt_hours(hrs)} hrs = ${line.amount} "
                      f"(clause {line.clause})")
     lines.append(f"\nTotal: ${p.total} (${p.hourly_rate}/hr)")
-    lines += [f"Note: {n}" for n in p.notes]
+    notes = list(state.get("notes") or []) + list(p.notes)
+    if p.day == "weekday" and not when:
+        notes.append(LOADING_HINT)
+    lines += [f"Note: {n}" for n in notes]
     return {"answer": "\n".join(lines) + f"\n\n{DISCLAIMER}"}
 
 
 def ask_user(state: State) -> State:
-    f = state["facts"]
-    missing = [text for name, text in REQUIRED_FOR_PAY.items() if getattr(f, name) is None]
+    missing = missing_facts(state["facts"])
     return {"answer": "To work out your pay I need a bit more information:\n"
                       + "\n".join(f"* {m}" for m in missing)}
 
@@ -160,14 +192,92 @@ def off_topic(state: State) -> State:
                       "Try asking about your rates, penalty rates, overtime, breaks or rosters."}
 
 
+# ---------- helpers (plain code) ----------
+def parse_time(value: str | None) -> time | None:
+    """'17:30' -> time(17, 30). Anything else -> None (treated as not given)."""
+    if not value or not TIME_FORMAT.match(value.strip()):
+        return None
+    h, m = value.strip().split(":")
+    return time(int(h), int(m))
+
+
+def fmt_hours(h) -> str:
+    """6.0 -> '6', 6.50 -> '6.5', 2.333 -> '2.33'."""
+    return f"{Decimal(str(h)).quantize(Decimal('0.01')).normalize():f}"
+
+
+def resolve_times(f: Facts) -> tuple[Facts, list[str]]:
+    """Clean the LLM's times and work out hours from them in code.
+
+    Times win over a stated hours figure, and the user is told if the two disagree
+    (usually an unpaid break). Only one of the two times counts as no times.
+    """
+    start, end = parse_time(f.start_time), parse_time(f.end_time)
+    if not (start and end):
+        if f.start_time or f.end_time:
+            log.info("ignoring incomplete or invalid times: %s to %s", f.start_time, f.end_time)
+        return f.model_copy(update={"start_time": None, "end_time": None}), []
+
+    hours = shift_minutes(start, end) / 60
+    notes = []
+    if f.hours is not None and abs(f.hours - hours) > 0.01:
+        notes.append(f"I used your start and end times ({fmt_hours(hours)} hours) rather than "
+                     f"{fmt_hours(f.hours)} hours. If you had an unpaid break, tell me the exact "
+                     f"times you worked.")
+    return f.model_copy(update={"start_time": start.strftime("%H:%M"),
+                                "end_time": end.strftime("%H:%M"), "hours": hours}), notes
+
+
+def resolve_day(f: Facts) -> Facts:
+    """A named day decides the day type: 'tuesday' -> weekday, 'sunday' -> sunday.
+    Public holidays stay public holidays whatever day they fall on."""
+    if not f.day_name or f.day == "public_holiday":
+        return f
+    named = f.day_name if f.day_name in ("saturday", "sunday") else "weekday"
+    if f.day not in (None, named):
+        log.info("day %r doesn't match %r, using the named day", f.day, f.day_name)
+    return f.model_copy(update={"day": named})
+
+
+def today() -> date:
+    return datetime.now(ZoneInfo(config.TIMEZONE)).date()
+
+
+def shift_date(f: Facts) -> date:
+    """The date the calculator checks times against and picks rates for.
+
+    A named day -> the most recent such day (today counts). A weekday shift with times
+    but no named day -> the most recent Monday to Friday. Otherwise today, in Australian
+    time: the server clock is UTC, which near 1 July could pick last year's rates."""
+    now = today()
+    if f.day_name:
+        return now - timedelta(days=(now.weekday() - DAY_NAMES.index(f.day_name)) % 7)
+    if f.start_time and f.day == "weekday":
+        back = max(0, now.weekday() - 4)          # Saturday -> 1 day back, Sunday -> 2
+        return now - timedelta(days=back)
+    return now
+
+
+def crosses_midnight(f: Facts) -> bool:
+    start, end = parse_time(f.start_time), parse_time(f.end_time)
+    return bool(start and end and end <= start)
+
+
+def missing_facts(f: Facts) -> list[str]:
+    """What still has to be asked before the calculator can run."""
+    missing = [text for name, text in REQUIRED_FOR_PAY.items() if getattr(f, name) is None]
+    if f.day == "weekday" and crosses_midnight(f) and not f.day_name:
+        missing.append(ASK_DAY_NAME)              # Friday night past midnight is paid differently
+    return missing
+
+
 # ---------- routing (plain code, no LLM) ----------
 def route_after_supervisor(state: State) -> Literal["award_rag", "pay_calculator", "ask_user", "off_topic"]:
     f = state["facts"]
     if f.intent == "off_topic":
         return "off_topic"
     if f.intent == "pay_calculation":
-        missing = [name for name in REQUIRED_FOR_PAY if getattr(f, name) is None]
-        return "ask_user" if missing else "pay_calculator"
+        return "ask_user" if missing_facts(f) else "pay_calculator"
     return "award_rag"
 
 

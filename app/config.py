@@ -40,3 +40,5 @@ LLM_MODEL = os.getenv("LLM_MODEL", "openai/gpt-oss-120b")
 # uses up the daily token limit of the model the app answers with
 ENRICH_MODEL = os.getenv("ENRICH_MODEL", "openai/gpt-oss-20b")
 DEFAULT_AWARD = os.getenv("DEFAULT_AWARD", "MA000009")
+# "today" for shift dates: Australian time, not the server's clock (cloud servers run on UTC)
+TIMEZONE = os.getenv("TIMEZONE", "Australia/Melbourne")

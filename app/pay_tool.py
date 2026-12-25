@@ -21,14 +21,26 @@ from app.pay_calculator import (
     CLASSIFICATIONS,
     DAY_PATTERN,
     EMPLOYMENT_GROUP,
+    MAX_BREAK_MINUTES,
     calculate,
-    shift_minutes,
+    worked_minutes,
 )
 
 # The allowed values come from the calculator's own settings, so the two can't drift apart.
 Level = Literal[tuple(CLASSIFICATIONS)]  # "Introductory level", "Level 1" ... "Level 6"
 Employment = Literal[tuple(EMPLOYMENT_GROUP)]  # "casual", "full_time", "part_time"
 Day = Literal[tuple(DAY_PATTERN)]  # "weekday", "saturday", "sunday", "public_holiday"
+
+
+class Break(BaseModel):
+    """One unpaid break."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    start: time = Field(description="When the break started, 24-hour HH:MM, e.g. 18:00.")
+    minutes: int = Field(
+        gt=0, le=MAX_BREAK_MINUTES, description="How long it was in minutes, e.g. 15."
+    )
 
 
 class PayRequest(BaseModel):
@@ -77,19 +89,34 @@ class PayRequest(BaseModel):
         description="Shift end, 24-hour HH:MM, e.g. 21:15. An end before the start "
         "means the shift runs past midnight (Monday to Thursday nights only).",
     )
+    breaks: list[Break] = Field(
+        default_factory=list,
+        description="Every UNPAID break in the shift, e.g. "
+        '[{"start": "18:00", "minutes": 15}, {"start": "20:00", "minutes": 15}]. '
+        "Leave empty if there were none. Never include paid rest breaks. Needs "
+        "start_time and end_time, and hours must equal the shift length minus the breaks.",
+    )
 
     @model_validator(mode="after")
     def check_times(self):
         if (self.start_time is None) != (self.end_time is None):
             raise ValueError("Give both start_time and end_time, or neither")
         if self.start_time is not None and self.end_time is not None:
-            minutes = shift_minutes(self.start_time, self.end_time)
+            minutes = worked_minutes(self.start_time, self.end_time, self.break_pairs())
             if Decimal(minutes) / 60 != self.hours:
+                off = sum(b.minutes for b in self.breaks)
+                unpaid = f" less {off} min of breaks" if off else ""
                 raise ValueError(
                     f"hours ({self.hours}) doesn't match {self.start_time:%H:%M} to "
-                    f"{self.end_time:%H:%M} ({minutes // 60}h{minutes % 60:02d}m)"
+                    f"{self.end_time:%H:%M}{unpaid} ({minutes // 60}h{minutes % 60:02d}m)"
                 )
+        elif self.breaks:
+            raise ValueError("A break needs start_time and end_time")
         return self
+
+    def break_pairs(self) -> list[tuple[time, int]]:
+        """The breaks as the (start, minutes) pairs the calculator uses."""
+        return [(b.start, b.minutes) for b in self.breaks]
 
 
 class PayLine(BaseModel):
@@ -144,6 +171,7 @@ def calculate_pay(request: PayRequest) -> PayResponse:
         junior_office=request.junior_office,
         start=request.start_time,
         end=request.end_time,
+        breaks=request.break_pairs(),
     )
     sources: dict[str, int | str | None] = {
         "classification_fixed_id": r.classification_id,

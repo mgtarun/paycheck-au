@@ -1,9 +1,14 @@
 """PayCheck AU agent graph, v1.
 
-    START -> supervisor -+-> award_rag -> answer ------> END    "when does overtime start"
-                         +-> pay_calculator -> pay_answer -> END  "Level 2 casual, 6 hours Sunday"
-                         +-> ask_user ----------------> END    pay question with missing facts
-                         +-> off_topic ---------------> END    "who won the cricket"
+    START -> guardrails -+-> (blocked) ----------------------------> END
+                         +-> supervisor -+-> award_rag -> answer ------> END
+                                         +-> pay_calculator -> pay_answer -> END
+                                         +-> ask_user ----------------> END
+                                         +-> off_topic ---------------> END
+
+guardrails stops prompt injection. If the question mentions an enterprise agreement
+or contract, it pauses (LangGraph interrupt) to ask whether an agreement or the award
+sets the user's pay, and continues when they answer.
 
 The LLM only reads the question (supervisor) and explains clauses (answer).
 Routing is plain code, and every dollar figure comes from the pay calculator.
@@ -14,14 +19,18 @@ from __future__ import annotations
 
 import argparse
 import logging
+import uuid
 from functools import lru_cache
 from typing import Literal, Optional, TypedDict
 
 from langchain_core.messages import HumanMessage, SystemMessage
+from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.graph import END, START, StateGraph
+from langgraph.types import Command, interrupt
 from pydantic import BaseModel, Field, ValidationError
 
 from app import config
+from app.guardrails import AGREEMENT_OPTIONS, AGREEMENT_QUESTION, NOT_SURE_NOTE, check_question
 from app.pay_tool import Day, Employment, Level, PayRequest, PayResponse, calculate_pay
 from app.retriever import Hit, get_client, search
 
@@ -68,6 +77,8 @@ class State(TypedDict, total=False):
     pay: PayResponse
     pay_error: str
     answer: str
+    blocked: str   # why guardrails stopped the question ("injection" or "enterprise_agreement")
+    note: str      # extra note added to the answer, e.g. when the user isn't sure about an agreement
 
 
 # ---------- llm ----------
@@ -80,6 +91,33 @@ def get_llm():
 
 
 # ---------- nodes (node name == function name) ----------
+def guardrails(state: State) -> State:
+    """Screen the question before any LLM call.
+
+    After the user answers, LangGraph runs this node again from the top and interrupt()
+    returns their answer instead of pausing. So nothing before interrupt() may have side
+    effects (check_question is plain code, safe to repeat).
+    """
+    g = check_question(state["question"])
+    if g.ok:
+        return {}
+    if not g.needs_clarification:  # injection: stop, nothing to ask
+        return {"answer": g.message, "blocked": g.reason}
+
+    choice = interrupt({"question": AGREEMENT_QUESTION, "options": AGREEMENT_OPTIONS})
+    if choice == "agreement":
+        return {"answer": g.message, "blocked": g.reason}
+    if choice == "not_sure":
+        return {"note": NOT_SURE_NOTE}
+    return {}  # "award": carry on as normal
+
+
+def with_note(state: State, text: str) -> str:
+    """Add the guardrail note (if any) and the disclaimer to an answer."""
+    note = f"\n\n{state['note']}" if state.get("note") else ""
+    return f"{text}{note}\n\n{DISCLAIMER}"
+
+
 def supervisor(state: State) -> State:
     extractor = get_llm().with_structured_output(Facts)
     facts = extractor.invoke([
@@ -100,7 +138,7 @@ def award_rag(state: State) -> State:
 def answer(state: State) -> State:
     hits = state.get("hits") or []
     if not hits:
-        return {"answer": "I couldn't find a clause in the award that answers this.\n\n" + DISCLAIMER}
+        return {"answer": with_note(state, "I couldn't find a clause in the award that answers this.")}
 
     context = "\n\n".join(f"[clause {h.clause}] {h.text}" for h in hits)
     reply = get_llm().invoke([
@@ -115,7 +153,7 @@ def answer(state: State) -> State:
         ),
         HumanMessage(state["question"]),
     ])
-    return {"answer": f"{reply.content}\n\n{DISCLAIMER}"}
+    return {"answer": with_note(state, reply.content)}
 
 
 def pay_calculator(state: State) -> State:
@@ -145,7 +183,7 @@ def pay_answer(state: State) -> State:
                      f"(clause {line.clause})")
     lines.append(f"\nTotal: ${p.total} (${p.hourly_rate}/hr)")
     lines += [f"Note: {n}" for n in p.notes]
-    return {"answer": "\n".join(lines) + f"\n\n{DISCLAIMER}"}
+    return {"answer": with_note(state, "\n".join(lines))}
 
 
 def ask_user(state: State) -> State:
@@ -161,6 +199,10 @@ def off_topic(state: State) -> State:
 
 
 # ---------- routing (plain code, no LLM) ----------
+def route_after_guardrails(state: State) -> Literal["supervisor", "__end__"]:
+    return END if state.get("blocked") else "supervisor"
+
+
 def route_after_supervisor(state: State) -> Literal["award_rag", "pay_calculator", "ask_user", "off_topic"]:
     f = state["facts"]
     if f.intent == "off_topic":
@@ -174,6 +216,7 @@ def route_after_supervisor(state: State) -> Literal["award_rag", "pay_calculator
 # ---------- graph ----------
 def build_graph():
     g = StateGraph(State)
+    g.add_node("guardrails", guardrails)
     g.add_node("supervisor", supervisor)
     g.add_node("award_rag", award_rag)
     g.add_node("answer", answer)
@@ -182,7 +225,8 @@ def build_graph():
     g.add_node("ask_user", ask_user)
     g.add_node("off_topic", off_topic)
 
-    g.add_edge(START, "supervisor")
+    g.add_edge(START, "guardrails")
+    g.add_conditional_edges("guardrails", route_after_guardrails, ["supervisor", END])
     g.add_conditional_edges("supervisor", route_after_supervisor,
                             ["award_rag", "pay_calculator", "ask_user", "off_topic"])
     g.add_edge("award_rag", "answer")
@@ -191,7 +235,10 @@ def build_graph():
     g.add_edge("pay_answer", END)
     g.add_edge("ask_user", END)
     g.add_edge("off_topic", END)
-    return g.compile()
+    # The checkpointer saves the state after every step, keyed by thread_id. interrupt()
+    # needs it: a paused conversation waits there until the user answers. In memory for
+    # now; use a database-backed checkpointer when deployed, or a restart loses it.
+    return g.compile(checkpointer=InMemorySaver())
 
 
 @lru_cache
@@ -199,8 +246,30 @@ def get_graph():
     return build_graph()
 
 
-def ask(question: str, award: str | None = None) -> State:
-    return get_graph().invoke({"question": question, "award": award or config.DEFAULT_AWARD})
+def ask(question: str, award: str | None = None, thread_id: str | None = None) -> State:
+    """Run the graph for one question.
+
+    If the result has an "__interrupt__" key, the graph paused to ask the user something:
+    show result["__interrupt__"][0].value and call resume() with the same thread_id.
+    """
+    run_config = {"configurable": {"thread_id": thread_id or str(uuid.uuid4())}}
+    return get_graph().invoke(
+        {"question": question, "award": award or config.DEFAULT_AWARD}, run_config)
+
+
+def resume(thread_id: str, choice: str) -> State:
+    """Continue a paused conversation with the user's answer (a key of AGREEMENT_OPTIONS)."""
+    return get_graph().invoke(Command(resume=choice), {"configurable": {"thread_id": thread_id}})
+
+
+def choose(payload: dict) -> str:
+    """Command line: show the question and options, return the chosen option key."""
+    print("\n" + payload["question"])
+    keys = list(payload["options"])
+    for n, key in enumerate(keys, 1):
+        print(f"  {n}. {payload['options'][key]}")
+    pick = input("Choose a number: ").strip()
+    return keys[int(pick) - 1] if pick.isdigit() and 1 <= int(pick) <= len(keys) else "not_sure"
 
 
 def main() -> None:
@@ -213,7 +282,10 @@ def main() -> None:
     a = p.parse_args()
 
     try:
-        result = ask(a.question, a.award)
+        thread_id = str(uuid.uuid4())
+        result = ask(a.question, a.award, thread_id=thread_id)
+        while "__interrupt__" in result:   # the graph paused to ask something
+            result = resume(thread_id, choose(result["__interrupt__"][0].value))
         print("\n" + result["answer"])
         if result.get("hits"):
             clauses = dict.fromkeys(h.clause for h in result["hits"])   # dedupe, keep order

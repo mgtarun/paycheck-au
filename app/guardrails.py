@@ -57,6 +57,22 @@ MESSAGES: dict[Reason, str] = {
     ),
 }
 
+# Asked when a question mentions an agreement or contract (enterprise_agreement).
+# The graph pauses with this question and resumes with one of the option keys.
+AGREEMENT_QUESTION = (
+    "Is your pay set by an enterprise agreement, or by the Hospitality award? "
+    "Your payslip or contract usually says which."
+)
+AGREEMENT_OPTIONS = {
+    "award": "The award",
+    "agreement": "An enterprise agreement",
+    "not_sure": "I'm not sure",
+}
+NOT_SURE_NOTE = (
+    "These are the award's minimum rates. If an enterprise agreement covers you, "
+    "your pay may be set by it instead. Check your payslip or contract, or contact "
+    "the Fair Work Ombudsman on 13 13 94."
+)
 
 @dataclass
 class GuardResult:
@@ -70,6 +86,11 @@ class GuardResult:
     @property
     def message(self) -> str:
         return MESSAGES.get(self.reason, "")
+
+    @property
+    def needs_clarification(self) -> bool:
+        """True when the user should be asked first instead of refused."""
+        return self.reason == "enterprise_agreement"
 
 
 def _search(patterns: list[str], text: str) -> str:

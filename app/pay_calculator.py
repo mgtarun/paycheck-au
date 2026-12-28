@@ -1,10 +1,11 @@
 """Calculate award pay for one shift from the MAPD CSVs. Pure Python, no LLM.
 
 Scope: Hospitality award (MA000009), ordinary hours, adult and junior employees,
-evening/night loadings (Monday to Friday) when start and end times are given, and
-overtime for adult casuals (hours past 12 in a shift).
+evening/night loadings (Monday to Friday) when start and end times are given,
+unpaid breaks, and overtime for adult casuals (hours past 12 in a shift).
 Not yet covered: overtime for full-time, part-time and junior employees, loadings
-for juniors, apprentices, allowances, managerial and casino gaming staff.
+for juniors, overtime on a shift with unpaid breaks, apprentices, allowances,
+managerial and casino gaming staff.
 
 Run:
     python app/pay_calculator.py "Level 2" casual sunday 6
@@ -17,6 +18,7 @@ Options: --age N (under 21 gets junior rates), --office (junior office employee)
 """
 
 import argparse
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import date, time
 from decimal import ROUND_HALF_UP, Decimal
@@ -98,6 +100,10 @@ EVENING_PERCENT = Decimal(10)  # 7.00 pm to midnight
 NIGHT_PERCENT = Decimal(15)  # midnight to 7.00 am
 EVENING_FROM = 19 * 60  # minutes after midnight
 NIGHT_UNTIL = 7 * 60
+MAX_BREAK_MINUTES = 120  # a longer gap is a split shift, which this does not cover
+
+# Unpaid breaks as (start time, minutes) pairs, e.g. [(time(18, 0), 15), (time(20, 0), 15)]
+Breaks = Sequence[tuple[time, int]]
 
 
 @dataclass
@@ -331,14 +337,62 @@ def shift_minutes(start: time, end: time) -> int:
     return (e - s) % 1440 or 1440
 
 
-def window_minutes(start: time, end: time) -> tuple[int, int]:
-    """Minutes worked in the evening window (7pm to midnight) and the night window
-    (midnight to 7am). A shift past midnight counts the time after midnight as night."""
+def break_range(start: time, end: time, break_start: time, minutes: int) -> tuple[int, int]:
+    """Where one unpaid break sits on the shift's timeline, as (break start, break end)
+    in minutes after midnight, e.g. 20:00 for 15 min -> (1200, 1215).
+
+    A break after midnight on a night shift goes past 1440, like the shift itself.
+    Raises if the break is not fully inside the shift.
+    """
+    if minutes <= 0:
+        raise ValueError("A break must be more than 0 minutes")
+    if minutes > MAX_BREAK_MINUTES:
+        raise ValueError(
+            f"A break of more than {MAX_BREAK_MINUTES} minutes is a split shift, "
+            "which isn't supported yet"
+        )
     s = start.hour * 60 + start.minute
     e = s + shift_minutes(start, end)
+    bs = break_start.hour * 60 + break_start.minute
+    if bs < s:
+        bs += 1440  # break after midnight
+    be = bs + minutes
+    if be > e:
+        raise ValueError(
+            f"The break ({break_start:%H:%M}, {minutes} min) must be inside "
+            f"the shift ({start:%H:%M} to {end:%H:%M})"
+        )
+    return bs, be
+
+
+def break_ranges(start: time, end: time, breaks: Breaks) -> list[tuple[int, int]]:
+    """break_range for every break, in time order. Raises if two breaks overlap,
+    because the same minutes would be taken off twice."""
+    ranges = sorted(break_range(start, end, bs, minutes) for bs, minutes in breaks)
+    for (_, previous_end), (next_start, _) in zip(ranges, ranges[1:]):
+        if next_start < previous_end:
+            raise ValueError("Two breaks overlap. Check their start times and lengths")
+    return ranges
+
+
+def worked_minutes(start: time, end: time, breaks: Breaks = ()) -> int:
+    """Shift length minus every unpaid break."""
+    on_break = sum(be - bs for bs, be in break_ranges(start, end, breaks))
+    return shift_minutes(start, end) - on_break
+
+
+def window_minutes(start: time, end: time, breaks: Breaks = ()) -> tuple[int, int]:
+    """Minutes worked in the evening window (7pm to midnight) and the night window
+    (midnight to 7am). A shift past midnight counts the time after midnight as night.
+    Only the part of a break that falls inside a window is taken off that window."""
+    s = start.hour * 60 + start.minute
+    e = s + shift_minutes(start, end)
+    ranges = break_ranges(start, end, breaks)
 
     def overlap(a: int, b: int) -> int:
-        return max(0, min(e, b) - max(s, a))
+        at_work = max(0, min(e, b) - max(s, a))
+        on_break = sum(max(0, min(be, b) - max(bs, a)) for bs, be in ranges)
+        return at_work - on_break
 
     evening = overlap(EVENING_FROM, 1440)
     night = overlap(0, NIGHT_UNTIL) + overlap(1440, 1440 + NIGHT_UNTIL)
@@ -351,14 +405,14 @@ def part_hours(minutes: int) -> int:
 
 
 def shift_loadings(
-    start: time, end: time, on: date
+    start: time, end: time, on: date, breaks: Breaks = ()
 ) -> tuple[list[LineItem], list[str], str | None]:
     """Evening and night loading lines for a Monday to Friday shift.
 
     Returns (line items, notes, base_pay_rate_id of the standard rate used).
     Returns nothing if no time was worked between 7pm and 7am.
     """
-    evening_min, night_min = window_minutes(start, end)
+    evening_min, night_min = window_minutes(start, end, breaks)
     if not (evening_min or night_min):
         return [], [], None
 
@@ -438,6 +492,7 @@ def calculate(
     junior_office: bool = False,
     start: time | None = None,
     end: time | None = None,
+    breaks: Breaks = (),
 ) -> PayResult:
     if employment not in EMPLOYMENT_GROUP:
         raise ValueError(f"employment must be one of {', '.join(EMPLOYMENT_GROUP)}")
@@ -455,11 +510,14 @@ def calculate(
         raise ValueError(f"A shift can't be more than {MAX_SHIFT} hours")
     if (start is None) != (end is None):
         raise ValueError("Give both start and end times, or neither")
+    if start is None and breaks:
+        raise ValueError("A break needs the shift's start and end times")
     if start is not None and end is not None:
-        minutes = shift_minutes(start, end)
+        minutes = worked_minutes(start, end, breaks)
         if Decimal(minutes) / 60 != hours:
+            unpaid = f" less {sum(m for _, m in breaks)} min of breaks" if breaks else ""
             raise ValueError(
-                f"{hours} hours doesn't match {start:%H:%M} to {end:%H:%M} "
+                f"{hours} hours doesn't match {start:%H:%M} to {end:%H:%M}{unpaid} "
                 f"({minutes // 60}h{minutes % 60:02d}m)"
             )
         if day == "weekday" and on.weekday() >= 5:
@@ -471,6 +529,12 @@ def calculate(
             )
 
     notes: list[str] = []
+    if breaks:
+        taken = ", ".join(f"{m} min at {bs:%H:%M}" for bs, m in breaks)
+        notes.append(
+            f"Unpaid breaks taken off: {taken}. Paid rest breaks don't change your pay "
+            "(clause 16)"
+        )
     adult, base_id, rates_from = ordinary_rate(level, on)
     percent, fwc_value, penalty_id = penalty_percent(employment, day, base_id, on)
 
@@ -508,6 +572,8 @@ def calculate(
     if employment == "casual" and hours > MAX_CASUAL_SHIFT:
         if j_pct is not None:
             raise ValueError("Overtime for junior employees isn't supported yet")
+        if breaks:
+            raise ValueError("Overtime with an unpaid break isn't supported yet")
         overtime_hours = hours - MAX_CASUAL_SHIFT
         overtime_items, overtime_ids = overtime_lines(
             adult, day, overtime_hours, base_id, on
@@ -530,7 +596,7 @@ def calculate(
             ordinary_end = (start.hour * 60 + start.minute + int(ordinary_paid * 60)) % 1440
             loading_end = time(ordinary_end // 60, ordinary_end % 60)
         loading_items, loading_notes, loading_rate_id = shift_loadings(
-            start, loading_end, on
+            start, loading_end, on, breaks
         )
         if loading_items and j_pct is not None:
             raise ValueError(

@@ -3,6 +3,7 @@
 No Groq key, models or Qdrant needed: the LLM and search are faked. The pay path
 uses the real calculator on the fixture CSVs (tests/conftest.py).
 """
+from datetime import date
 from decimal import Decimal
 
 import pytest
@@ -39,6 +40,10 @@ def hit(clause):
 
 @pytest.fixture
 def fake(monkeypatch):
+    # Pin "today" to Wednesday 15 July 2026 (rates from 1 July 2026), so results never
+    # depend on the day the tests run.
+    monkeypatch.setattr(G, "today", lambda: date(2026, 7, 15))
+
     def setup(facts, hits=()):
         llm = FakeLLM(facts)
         monkeypatch.setattr(G, "get_llm", lambda: llm)
@@ -118,3 +123,160 @@ def test_casual_overtime_is_calculated(fake):
 ])
 def test_route_after_supervisor(facts, route):
     assert G.route_after_supervisor({"facts": facts}) == route
+
+# ---------- shift times (evening and night loadings, clause 29.2) ----------
+def casual_weekday(**kw):
+    return G.Facts(intent="pay_calculation", level="Level 2", employment="casual",
+                   day="weekday", **kw)
+
+
+def test_times_give_hours_and_evening_loading(fake):
+    # 5pm to 11pm: 2 ordinary hours, then 4 hours in the 7pm to midnight evening window.
+    fake(casual_weekday(start_time="17:00", end_time="23:00"))
+    out = G.ask("Level 2 casual, Tuesday 5pm to 11pm, what should I get?")
+    assert out["facts"].hours == 6                          # worked out in code, not by the LLM
+    assert "17:00 to 23:00, 6 hours" in out["answer"]
+    evening = next(l for l in out["pay"].lines if l.label == "Evening loading")
+    assert evening.hours == 4
+    assert "Evening loading: $2.95/hr x 4 hrs" in out["answer"]   # the loading's own hours, not 6
+    assert G.LOADING_HINT not in out["answer"]                    # times already given
+
+
+def test_night_shift_past_midnight(fake):
+    fake(casual_weekday(day_name="monday", start_time="22:00", end_time="02:00"))
+    out = G.ask("Level 2 casual, Monday night 10pm to 2am")
+    assert out["facts"].hours == 4
+    labels = {l.label for l in out["pay"].lines}
+    assert {"Evening loading", "Night loading"} <= labels
+
+
+def test_times_win_over_stated_hours_and_user_is_told(fake):
+    fake(casual_weekday(hours=5, start_time="17:00", end_time="23:00"))
+    out = G.ask("Level 2 casual, 5 hours, 5pm to 11pm Tuesday")
+    assert out["facts"].hours == 6
+    assert "rather than 5 hours" in out["answer"]
+    assert "unpaid break" in out["answer"]
+
+
+def test_only_one_time_counts_as_no_times(fake):
+    fake(casual_weekday(start_time="17:00"))
+    out = G.ask("Level 2 casual, started at 5pm Tuesday")
+    assert out["facts"].start_time is None
+    assert "pay" not in out
+    assert "start and end times" in out["answer"]           # asked for hours or times
+
+
+def test_invalid_time_is_ignored(fake):
+    fake(casual_weekday(hours=6, start_time="5pm", end_time="11pm"))
+    out = G.ask("Level 2 casual, 6 hours 5pm to 11pm")
+    assert out["facts"].start_time is None
+    assert out["facts"].hours == 6
+
+
+def test_weekday_without_times_gets_loading_hint(fake):
+    fake(casual_weekday(hours=6))
+    out = G.ask("Level 2 casual, 6 hours on Tuesday")
+    assert G.LOADING_HINT in out["answer"]
+
+
+def test_weekend_without_times_has_no_loading_hint(fake):
+    fake(G.Facts(intent="pay_calculation", level="Level 2", employment="casual",
+                 day="sunday", hours=6))
+    out = G.ask("Level 2 casual, 6 hours on Sunday")
+    assert G.LOADING_HINT not in out["answer"]
+    assert "6 hours" in out["answer"] and "6.0 hours" not in out["answer"]
+
+
+@pytest.mark.parametrize("value, expected", [
+    ("17:00", (17, 0)), ("00:00", (0, 0)), ("23:59", (23, 59)), (" 09:30 ", (9, 30)),
+    ("24:00", None), ("5pm", None), ("7:00", None), ("", None), (None, None),
+])
+def test_parse_time(value, expected):
+    t = G.parse_time(value)
+    assert (t.hour, t.minute) == expected if expected else t is None
+
+
+@pytest.mark.parametrize("value, text", [(6.0, "6"), (Decimal("6.50"), "6.5"), (2.3333, "2.33")])
+def test_fmt_hours(value, text):
+    assert G.fmt_hours(value) == text
+
+
+# ---------- day names and the real shift date ----------
+def test_named_day_sets_day_type(fake):
+    fake(G.Facts(intent="pay_calculation", level="Level 2", employment="casual",
+                 day_name="sunday", hours=6))
+    out = G.ask("Level 2 casual, 6 hours last Sunday")
+    assert out["facts"].day == "sunday"
+    assert out["pay"].total == Decimal("284.34")
+
+
+def test_named_day_beats_wrong_day_type(fake):
+    fake(G.Facts(intent="pay_calculation", level="Level 2", employment="casual",
+                 day="weekday", day_name="saturday", hours=6))
+    assert G.ask("Saturday shift")["facts"].day == "saturday"
+
+
+def test_public_holiday_is_kept(fake):
+    f = G.resolve_day(G.Facts(intent="pay_calculation", day="public_holiday", day_name="monday"))
+    assert f.day == "public_holiday"
+
+
+@pytest.mark.parametrize("today_, name, expected", [
+    (date(2026, 7, 15), "tuesday", date(2026, 7, 14)),     # Wednesday -> yesterday
+    (date(2026, 7, 15), "wednesday", date(2026, 7, 15)),   # today counts
+    (date(2026, 7, 15), "thursday", date(2026, 7, 9)),     # last week's Thursday
+])
+def test_shift_date_for_named_day(monkeypatch, today_, name, expected):
+    monkeypatch.setattr(G, "today", lambda: today_)
+    assert G.shift_date(G.Facts(intent="pay_calculation", day_name=name)) == expected
+
+
+@pytest.mark.parametrize("today_, expected", [
+    (date(2026, 7, 18), date(2026, 7, 17)),   # Saturday -> Friday
+    (date(2026, 7, 19), date(2026, 7, 17)),   # Sunday -> Friday
+    (date(2026, 7, 15), date(2026, 7, 15)),   # Wednesday -> today
+])
+def test_weekday_with_times_on_a_weekend_uses_last_weekday(monkeypatch, today_, expected):
+    # The bug this fixes: asked on a weekend, the calculator used today and refused
+    # every weekday shift that had times.
+    monkeypatch.setattr(G, "today", lambda: today_)
+    f = G.Facts(intent="pay_calculation", day="weekday", start_time="17:00", end_time="23:00")
+    assert G.shift_date(f) == expected
+
+
+def test_weekday_shift_with_times_works_when_asked_on_sunday(fake, monkeypatch):
+    monkeypatch.setattr(G, "today", lambda: date(2026, 7, 19))
+    fake(casual_weekday(start_time="17:00", end_time="23:00"))
+    out = G.ask("Level 2 casual, weekday 5pm to 11pm")
+    assert "pay" in out, out.get("answer")
+
+
+def test_past_midnight_without_day_name_asks_which_day(fake):
+    fake(casual_weekday(start_time="22:00", end_time="02:00"))
+    out = G.ask("Level 2 casual, weeknight 10pm to 2am")
+    assert "pay" not in out
+    assert "which day of the week" in out["answer"]
+
+
+def test_friday_night_past_midnight_is_refused_with_reason(fake):
+    fake(casual_weekday(day_name="friday", start_time="22:00", end_time="02:00"))
+    out = G.ask("Level 2 casual, Friday 10pm to 2am")
+    assert "pay" not in out
+    assert "Monday to Thursday" in out["answer"]
+
+
+def test_no_day_info_uses_australian_today(fake):
+    assert G.shift_date(G.Facts(intent="pay_calculation", day="sunday")) == date(2026, 7, 15)
+
+
+def test_today_uses_configured_timezone(monkeypatch):
+    # 11pm UTC on 30 June is already 1 July in Melbourne, when new rates start.
+    from datetime import datetime as real_dt, timezone
+
+    class FakeNow(real_dt):
+        @classmethod
+        def now(cls, tz=None):
+            return real_dt(2026, 6, 30, 23, 0, tzinfo=timezone.utc).astimezone(tz)
+
+    monkeypatch.setattr(G, "datetime", FakeNow)
+    assert G.today() == date(2026, 7, 1)

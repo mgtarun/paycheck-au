@@ -47,6 +47,7 @@ from app.guardrails import AGREEMENT_OPTIONS, AGREEMENT_QUESTION, NOT_SURE_NOTE,
 from app.pay_calculator import shift_minutes, worked_minutes
 from app.pay_tool import Day, Employment, Level, PayRequest, PayResponse, calculate_pay
 from app.retriever import Hit, get_client, search
+from app.verifier import CITE
 
 log = logging.getLogger(__name__)
 
@@ -144,6 +145,7 @@ class State(TypedDict, total=False):
     answer: str
     blocked: str            # why guardrails stopped it ("injection" or "enterprise_agreement")
     note: str               # extra note for the answer, e.g. not sure about an agreement
+    draft: str              # the writer's answer with [cite:x] markers, before display (for the verifier)
 
 
 # ---------- llm ----------
@@ -274,15 +276,20 @@ def answer(state: State) -> State:
         SystemMessage(
             "You answer questions about the Hospitality Industry (General) Award 2020 for workers.\n"
             "Rules:\n"
-            "1. Use ONLY the clauses below. If they do not answer the question, say so.\n"
-            "2. After each fact, cite its clause like (clause 28.2).\n"
-            "3. Never work out dollar amounts yourself.\n"
-            "4. Plain, short English a worker can understand.\n\n"
+            "1. Use ONLY the clauses below. Give whatever they DO say that helps the worker, "
+"even if it only partly answers the question. If they don't answer it, say the award "
+"clauses I found don't cover it. Never mention 'the clauses provided' or 'the context'.\n"
+            "2. End every sentence with the clause it comes from, like [cite:28.2]. "
+            "If a sentence uses two clauses, write [cite:28.2, 29.1].\n"
+            "3. Only cite clause numbers shown in square brackets below. Never invent one.\n"
+            "4. Never work out dollar amounts yourself.\n"
+            "5. Plain, short English a worker can understand.\n\n"
             f"Clauses:\n{context}"
         ),
         HumanMessage(state["question"]),
     ])
-    return {"answer": with_note(state, reply.content)}
+    draft = reply.content
+    return {"draft": draft, "answer": with_note(state, show_citations(draft))}
 
 
 def pay_calculator(state: State) -> State:
@@ -364,6 +371,21 @@ def fmt_hours(h) -> str:
     """6.0 -> '6', 6.50 -> '6.5', 2.333 -> '2.33'."""
     return f"{Decimal(str(h)).quantize(Decimal('0.01')).normalize():f}"
 
+def show_citations(text: str) -> str:
+    """Turn the writer's [cite:28.2] markers into readable (clause 28.2) for the user.
+
+    The raw markers stay in state["draft"] for the verifier.
+    """
+    def readable(m: re.Match) -> str:
+        nums = [c.strip().removeprefix("clause").strip()
+                for c in re.split(r"[,;]", m.group(1)) if c.strip()]
+        if not nums:
+            return ""
+        return f"(clause{'s' if len(nums) > 1 else ''} {', '.join(nums)})"
+
+    text = CITE.sub(readable, text)
+    text = re.sub(r"[ \t]+([.,;!?])", r"\1", text)     # no space before punctuation
+    return re.sub(r"[ \t]{2,}", " ", text)               # no double spaces
 
 def plain_error(e: Exception) -> str:
     """The message a person can read, without pydantic's '1 validation error for ...'."""
@@ -537,7 +559,7 @@ def route_after_reply(
 # A thread keeps its state between questions, so each new question clears the last one's.
 NEW_QUESTION: State = {"said": None, "facts": None, "asks": 0, "reply": None, "hits": None,
                        "pay": None, "pay_error": None, "notes": None, "answer": None,
-                       "blocked": None, "note": None}
+                       "blocked": None, "note": None, "draft": None}
 
 
 @lru_cache

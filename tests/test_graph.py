@@ -12,6 +12,8 @@ from langchain_core.messages import AIMessage
 import app.graph as G
 from app.retriever import Hit
 
+from app.verifier import split_claims
+
 
 class FakeLLM:
     """Stands in for Groq. Returns fixed facts and a fixed answer, and records prompts."""
@@ -280,3 +282,44 @@ def test_today_uses_configured_timezone(monkeypatch):
 
     monkeypatch.setattr(G, "datetime", FakeNow)
     assert G.today() == date(2026, 7, 1)
+
+
+HITS = [Hit("MA000009", "28.2", "28", "Overtime", "Part 5", "Overtime is paid at 150%...", 0.9)]
+
+
+class FakeWriter:
+    def __init__(self, text):
+        self.text = text
+        self.messages = None
+
+    def invoke(self, messages):
+        self.messages = messages
+        return type("Reply", (), {"content": self.text})()
+
+
+def test_writer_is_asked_for_cite_markers(monkeypatch):
+    fake = FakeWriter("Overtime is paid at 150% [cite:28.2].")
+    monkeypatch.setattr(G, "get_llm", lambda: fake)
+    G.answer({"question": "when does overtime start", "hits": HITS})
+    assert "[cite:28.2]" in fake.messages[0].content
+
+
+def test_draft_keeps_markers_and_answer_shows_clauses(monkeypatch):
+    monkeypatch.setattr(G, "get_llm", lambda: FakeWriter("Overtime is paid at 150% [cite:28.2]."))
+    out = G.answer({"question": "when does overtime start", "hits": HITS})
+    assert out["draft"] == "Overtime is paid at 150% [cite:28.2]."
+    assert "Overtime is paid at 150% (clause 28.2)." in out["answer"]
+    assert "[cite:" not in out["answer"]
+
+
+def test_the_verifier_can_read_the_draft(monkeypatch):
+    monkeypatch.setattr(G, "get_llm", lambda: FakeWriter(
+        "Overtime is paid at 150% [cite:28.2]. It starts after 38 hours. [cite:28.1]"))
+    out = G.answer({"question": "when does overtime start", "hits": HITS})
+    assert [c.cites for c in split_claims(out["draft"])] == [["28.2"], ["28.1"]]
+
+
+def test_show_citations():
+    assert G.show_citations("Two apply [cite:28.2, 29.1].") == "Two apply (clauses 28.2, 29.1)."
+    assert G.show_citations("Pay rises. [cite:29.2]") == "Pay rises. (clause 29.2)"
+    assert G.show_citations("Nothing here.") == "Nothing here."

@@ -87,7 +87,8 @@ class PayRequest(BaseModel):
     end_time: time | None = Field(
         default=None,
         description="Shift end, 24-hour HH:MM, e.g. 21:15. An end before the start "
-        "means the shift runs past midnight (Monday to Thursday nights only).",
+        "means the shift runs past midnight. If the day rate changes there, each side is "
+        "paid at its own rate, so shift_date must be the date the shift STARTED.",
     )
     breaks: list[Break] = Field(
         default_factory=list,
@@ -152,6 +153,11 @@ class PayResponse(BaseModel):
     )
     hourly_rate: Decimal
     total: Decimal
+    split: bool = Field(
+        default=False,
+        description="True if the shift was paid in two parts, before and after midnight. "
+        "hourly_rate is then for the first part only.",
+    )
     lines: list[PayLine]
     notes: list[str]
     sources: dict[str, int | str | None] = Field(
@@ -180,6 +186,8 @@ def calculate_pay(request: PayRequest) -> PayResponse:
     }
     if r.loading_rate_id:  # the Level 4 rate the evening/night loadings come from
         sources["loading_base_pay_rate_id"] = r.loading_rate_id
+    if r.split:
+        sources["after_midnight_penalty_fixed_id"] = r.after_midnight_penalty_id
     for kind, penalty_id in r.overtime_ids.items():  # one per overtime rate used
         sources[f"overtime_{kind}_penalty_fixed_id"] = penalty_id
     return PayResponse(
@@ -194,6 +202,7 @@ def calculate_pay(request: PayRequest) -> PayResponse:
         hours_paid=r.hours_paid,
         hourly_rate=r.hourly_rate,
         total=r.total,
+        split=r.split,
         lines=[
             PayLine(
                 label=i.label,

@@ -153,18 +153,6 @@ def test_start_without_end_is_refused():
         calculate("Level 2", "casual", "weekday", 4, ON, start=t("17:00"))
 
 
-def test_shift_past_midnight_on_friday_is_refused():
-    # After midnight on Friday it is Saturday, which has a different rate.
-    with pytest.raises(ValueError, match="past midnight"):
-        calculate("Level 2", "full_time", "weekday", 6, FRI, start=t("22:00"), end=t("04:00"))
-
-
-@pytest.mark.parametrize("day, on", [("saturday", SAT), ("sunday", SUN), ("public_holiday", ON)])
-def test_shift_past_midnight_on_other_day_types_is_refused(day, on):
-    with pytest.raises(ValueError, match="past midnight"):
-        calculate("Level 2", "full_time", day, 6, on, start=t("22:00"), end=t("04:00"))
-
-
 def test_weekday_label_on_a_weekend_date_is_refused():
     with pytest.raises(ValueError, match="weekend"):
         calculate("Level 2", "full_time", "weekday", 4, SAT, start=t("09:00"), end=t("13:00"))

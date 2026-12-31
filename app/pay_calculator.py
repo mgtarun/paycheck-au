@@ -2,16 +2,18 @@
 
 Scope: Hospitality award (MA000009), ordinary hours, adult and junior employees,
 evening/night loadings (Monday to Friday) when start and end times are given,
-unpaid breaks, and overtime for adult casuals (hours past 12 in a shift).
+unpaid breaks, overtime for adult casuals (hours past 12 in a shift), and shifts that
+run past midnight into a day with a different rate (split at midnight). Public holidays
+after midnight are found from the Victorian list in app/dates.py.
 Not yet covered: overtime for full-time, part-time and junior employees, loadings
 for juniors, overtime on a shift with unpaid breaks, apprentices, allowances,
 managerial and casino gaming staff.
 
 Run:
-    python app/pay_calculator.py "Level 2" casual sunday 6
-    python app/pay_calculator.py "Level 2" casual sunday 6 --age 18
-    python app/pay_calculator.py "Level 2" casual sunday 6 --date 2026-03-01
-    python app/pay_calculator.py "Level 2" part_time weekday 4.25 --start 17:00 --end 21:15
+    python -m app.pay_calculator "Level 2" casual sunday 6
+    python -m app.pay_calculator "Level 2" casual sunday 6 --age 18
+    python -m app.pay_calculator "Level 2" casual sunday 6 --date 2026-03-01
+    python -m app.pay_calculator "Level 2" part_time weekday 4.25 --start 17:00 --end 21:15
 Options: --age N (under 21 gets junior rates), --office (junior office employee),
 --date YYYY-MM-DD (shift date, default today, so past shifts use the old rates),
 --start HH:MM --end HH:MM (needed for evening and night loadings).
@@ -20,10 +22,12 @@ Options: --age N (under 21 gets junior rates), --office (junior office employee)
 import argparse
 from collections.abc import Sequence
 from dataclasses import dataclass, field
-from datetime import date, time
+from datetime import date, time, timedelta
 from decimal import ROUND_HALF_UP, Decimal
 
 import pandas as pd
+
+from app.dates import day_type, holiday_name
 
 AWARD = "MA000009"
 DATA = "data/processed"
@@ -143,6 +147,10 @@ class PayResult:
     loading_rate_id: str | None = None  # Level 4 base_pay_rate_id behind the loadings
     # penalty_fixed_id of each overtime rate used, e.g. {"weekday_first": 5652}
     overtime_ids: dict[str, int | None] = field(default_factory=dict)
+    # True if the shift was paid in two parts, before and after midnight. day, percent and
+    # hourly_rate are then for the first part only; line_items and total cover both.
+    split: bool = False
+    after_midnight_penalty_id: int | None = None  # penalty_fixed_id of the second part
 
 
 def money(x) -> Decimal:
@@ -481,6 +489,76 @@ def minimum_hours(employment: str, day: str) -> tuple[Decimal, str] | None:
     return MIN_HOURS.get((employment, day)) or MIN_HOURS.get((employment, "any"))
 
 
+def split_breaks(ranges: list[tuple[int, int]], a: int, b: int) -> list[tuple[time, int]]:
+    """The parts of the breaks that fall between minute a and minute b, as (start, minutes).
+    A break from 23:45 to 00:15 gives 15 minutes to each side of midnight."""
+    parts = []
+    for bs, be in ranges:
+        first, last = max(bs, a), min(be, b)
+        if last > first:
+            parts.append((time(first % 1440 // 60, first % 60), last - first))
+    return parts
+
+
+def split_at_midnight(
+    level: str, employment: str, day: str, after: str, hours: Decimal, on: date,
+    start: time, end: time, breaks: Breaks, **options,
+) -> PayResult:
+    """Pay a shift in two parts, before and after midnight, each at its own day's rate.
+
+    Friday 18:00 to 02:00 becomes Friday 18:00 to 00:00 plus Saturday 00:00 to 02:00.
+    """
+    if employment == "casual" and hours > MAX_CASUAL_SHIFT:
+        raise ValueError("Overtime on a shift that changes day at midnight isn't supported yet")
+    # The minimum is for the whole shift (clause 29.4(c)), so check it here, not per part.
+    minimum = max((m for d in (day, after) if (m := minimum_hours(employment, d))), default=None)
+    if minimum and hours < minimum[0]:
+        raise ValueError(
+            f"This shift is under the {minimum[0]} hour minimum (clause {minimum[1]}) and "
+            "changes day at midnight, which isn't supported yet"
+        )
+
+    ranges = break_ranges(start, end, breaks)
+    end_minute = 1440 + end.hour * 60 + end.minute
+    midnight = time(0)
+    pieces = [  # (day, date, start, end, breaks inside this part)
+        (day, on, start, midnight, split_breaks(ranges, 0, 1440)),
+        (after, on + timedelta(days=1), midnight, end, split_breaks(ranges, 1440, end_minute)),
+    ]
+    results = []
+    for part_day, part_on, s, e, part_breaks in pieces:
+        minutes = worked_minutes(s, e, part_breaks)
+        if not minutes:  # a break covered this whole part
+            continue
+        r = calculate(
+            level, employment, part_day, Decimal(minutes) / 60, part_on,
+            start=s, end=e, breaks=part_breaks, _whole_shift=False, **options,
+        )
+        name = "public holiday" if part_day == "public_holiday" else f"{part_on:%A}"
+        for item in r.line_items:
+            if name.lower() not in item.label.lower():  # "Saturday penalty" already says it
+                item.label = f"{item.label}, {name}"
+            item.hours = item.hours if item.hours is not None else r.hours_paid
+        results.append(r)
+
+    whole = results[0]
+    if len(results) == 2:
+        second = results[1]
+        whole.split = True
+        whole.hours_worked = hours
+        whole.hours_paid += second.hours_paid
+        whole.total += second.total
+        whole.line_items += second.line_items
+        whole.notes += [n for n in second.notes if n not in whole.notes]
+        whole.after_midnight_penalty_id = second.penalty_id
+        whole.loading_rate_id = whole.loading_rate_id or second.loading_rate_id
+        next_day = on + timedelta(days=1)
+        holiday = f", {holiday_name(next_day)}" if holiday_name(next_day) else ""
+        whole.notes.insert(0, f"The day changed at midnight, so hours before and after it are "
+                              f"paid at different rates ({on:%A}, then {next_day:%A}{holiday})")
+    return whole
+
+
 def calculate(
     level: str,
     employment: str,
@@ -493,6 +571,7 @@ def calculate(
     start: time | None = None,
     end: time | None = None,
     breaks: Breaks = (),
+    _whole_shift: bool = True,  # False only for one part of a shift split at midnight
 ) -> PayResult:
     if employment not in EMPLOYMENT_GROUP:
         raise ValueError(f"employment must be one of {', '.join(EMPLOYMENT_GROUP)}")
@@ -522,11 +601,20 @@ def calculate(
             )
         if day == "weekday" and on.weekday() >= 5:
             raise ValueError(f"{on} is a weekend, but day is 'weekday'")
-        if end <= start and not (day == "weekday" and on.weekday() <= 3):
-            raise ValueError(
-                "Shifts past midnight are only supported on Monday to Thursday "
-                "nights; after midnight on other days a different day rate applies"
-            )
+        # An end at or before the start is past midnight. Exactly 00:00 is the end of the
+        # same day, so there is nothing to split.
+        if end <= start and end != time(0):
+            if day != "public_holiday" and holiday_name(on):
+                raise ValueError(f"{on} is a public holiday ({holiday_name(on)}), "
+                                 f"but day is '{day}'")
+            if day in ("saturday", "sunday") and day != day_type(on):
+                raise ValueError(f"{on} is not a {day.title()}. Give the date the shift started")
+            after = day_type(on + timedelta(days=1))
+            if after != day:  # most Monday to Thursday nights stay in one piece
+                return split_at_midnight(
+                    level, employment, day, after, hours, on, start, end, breaks,
+                    age=age, junior_office=junior_office,
+                )
 
     notes: list[str] = []
     if breaks:
@@ -553,7 +641,7 @@ def calculate(
     hourly = money(base * percent / 100)
 
     paid = hours
-    minimum = minimum_hours(employment, day)
+    minimum = minimum_hours(employment, day) if _whole_shift else None
     if minimum and hours < minimum[0]:
         paid = minimum[0]
         notes.append(f"Paid the minimum {minimum[0]} hours (clause {minimum[1]})")

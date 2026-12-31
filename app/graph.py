@@ -16,7 +16,8 @@ sets the user's pay, and continues when they answer.
 The LLM only reads what the user wrote (supervisor, read_reply) and explains clauses (answer).
 Routing is plain code, and every dollar figure comes from the pay calculator.
 Shift times ("5pm to 11pm") and breaks are turned into hours by code, never by the LLM, so
-evening and night loadings (clause 29.2) are paid on exactly the right hours.
+evening and night loadings (clause 29.2) are paid on exactly the right hours. Dates work the
+same way: the LLM copies "25/12", and app/dates.py finds the date and any public holiday.
 
 Pausing: guardrails and ask_user call interrupt(), and the checkpointer saves the state under
 a thread_id (one per conversation). Calling ask() again with that thread_id continues from there.
@@ -43,6 +44,8 @@ from langgraph.types import Command, interrupt
 from pydantic import BaseModel, Field, ValidationError
 
 from app import config
+from app.dates import (DAY_NAMES, YEARS_COVERED, day_type, holiday_name, last_named, read_date,
+                       show_date)
 from app.guardrails import AGREEMENT_OPTIONS, AGREEMENT_QUESTION, NOT_SURE_NOTE, check_question
 from app.pay_calculator import shift_minutes, worked_minutes
 from app.pay_tool import Day, Employment, Level, PayRequest, PayResponse, calculate_pay
@@ -60,14 +63,16 @@ DISCLAIMER = (
 REQUIRED_FOR_PAY = {
     "level": "your classification level (for example Level 2)",
     "employment": "whether you are casual, part time or full time",
-    "day": "which day you worked (a weekday, Saturday, Sunday or a public holiday)",
+    "day": "which day you worked (a date like 25/12, or a day like Friday)",
     "hours": "how many hours you worked (or your start and end times)",
 }
 
+# If the LLM puts one of these in date_said, it isn't a date: day already covers it
+NOT_A_DATE = re.compile(r"((on )?an? )?(week ?day|week ?night|weekend|public holiday)")
 TIME_FORMAT = re.compile(r"^([01]\d|2[0-3]):[0-5]\d$")   # 24-hour HH:MM
-DAY_NAMES = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
 DayName = Literal["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
 ASK_DAY_NAME = "which day of the week the shift started (shifts past midnight are paid by day)"
+ASK_DATE = "the date the shift started, day first, like 25/12"
 ASK_TIMES = "your start and end times (needed to take your break off)"
 ASK_BREAK_PAID = "whether your break was paid or unpaid"
 ASK_BREAK_START = "what time each unpaid break started"
@@ -79,6 +84,11 @@ LOADING_HINT = ("If any of these hours were between 7pm and 7am, ask again with 
                 "end times: evening and night loadings may apply (clause 29.2).")
 BREAK_HINT = ("I counted the whole shift as paid. If you had an unpaid break, ask again and say "
               "when it started and how long it was.")
+
+
+VIC_ONLY = "I only check Victorian public holidays for now. Other states can have different ones."
+NO_DATE_HINT = ("I don't know the date, so I didn't check for a public holiday. If it might have "
+                "been one, ask again with the date.")
 
 
 # ---------- state ----------
@@ -105,6 +115,10 @@ class ShiftFacts(BaseModel):
     day: Optional[Day] = Field(None, description="'weekday' means Monday to Friday")
     day_name: Optional[DayName] = Field(
         None, description="the day of the week, only if the user names it, e.g. 'tuesday'")
+    date_said: Optional[str] = Field(
+        None, description="when the shift was, copied exactly as the user wrote it, e.g. '25/12', "
+                          "'11 December', 'yesterday', 'Boxing Day', '2 weeks ago'. Never convert "
+                          "it. Empty if the user only gives a day of the week")
     hours: Optional[float] = Field(None, gt=0, le=24, description="hours worked in the shift")
     age: Optional[int] = Field(None, ge=1, le=120, description="only if the user says their age")
     start_time: Optional[str] = Field(
@@ -201,6 +215,7 @@ READING_RULES = (
     "Only fill a field if the user says it. Do not guess. "
     "Write times in 24-hour HH:MM (5pm is 17:00, midnight is 00:00). "
     "If the user names a day of the week, fill day_name too. "
+    "If the user says a date, copy their words into date_said and never work out a date yourself. "
     "Do not work out hours from times, and do not take breaks off the hours."
 )
 
@@ -321,18 +336,25 @@ def pay_answer(state: State) -> State:
     p, f = state["pay"], state["facts"]
     who = f", age {p.age}" if p.age is not None else ""
     when = f", {f.start_time} to {f.end_time}" if f.start_time and f.end_time else ""
-    lines = [f"{p.level}, {p.employment.replace('_', ' ')}{who}, {p.day.replace('_', ' ')}{when}, "
+    on = known_date(f)
+    day = p.day.replace("_", " ") + (f", {show_date(on)}" if on else "")
+    lines = [f"{p.level}, {p.employment.replace('_', ' ')}{who}, {day}{when}, "
              f"{fmt_hours(p.hours_worked)} hours (rates in force from {p.rates_from}):", ""]
     for line in p.lines:
         hrs = line.hours if line.hours is not None else p.hours_paid   # loadings cover part of a shift
         lines.append(f"* {line.label}: ${line.hourly}/hr x {fmt_hours(hrs)} hrs = ${line.amount} "
                      f"(clause {line.clause})")
-    lines.append(f"\nTotal: ${p.total} (ordinary rate ${p.hourly_rate}/hr)")
+    rate = "" if p.split else f" (ordinary rate ${p.hourly_rate}/hr)"   # a split shift has two rates
+    lines.append(f"\nTotal: ${p.total}{rate}")
     notes = list(state.get("notes") or []) + list(p.notes)
     if p.day == "weekday" and not when:
         notes.append(LOADING_HINT)
     if when and not f.breaks and not state["said"].breaks and p.hours_worked > BREAK_HINT_AFTER:
         notes.append(BREAK_HINT)
+    if on:
+        notes.append(VIC_ONLY)
+    elif p.day != "public_holiday":
+        notes.append(NO_DATE_HINT)
     lines += [f"Note: {n}" for n in notes]
     return {"answer": with_note(state, "\n".join(lines))}
 
@@ -404,11 +426,28 @@ def merge(said: Facts, reply: Reply) -> Facts:
               if name != "breaks" and getattr(reply, name) is not None}
     if reply.day in ("saturday", "sunday", "weekday") and not reply.day_name:
         update["day_name"] = None                 # "it was a Sunday" beats an earlier "Tuesday"
+    if reply.date_said:                           # a date beats any earlier day
+        update["day_name"] = reply.day_name
+        update["day"] = reply.day or ("public_holiday" if said.day == "public_holiday" else None)
+    elif names_another_day(said, reply):
+        update["date_said"] = None                # "no, it was Sunday" beats an earlier date
     breaks = merge_breaks(said.breaks or [], reply.breaks or [])
     if reply.all_breaks_paid is not None:
         breaks = [b if b.paid is not None else b.model_copy(update={"paid": reply.all_breaks_paid})
                   for b in breaks]
     return said.model_copy(update={**update, "breaks": breaks or None})
+
+
+def names_another_day(said: Facts, reply: Reply) -> bool:
+    """True if the reply gives a day that doesn't fit the date we already had."""
+    if not reply.day_name and reply.day in (None, "public_holiday"):
+        return False
+    on = read_date(said.date_said, today())
+    if not on:
+        return True
+    if reply.day_name:
+        return reply.day_name != DAY_NAMES[on.weekday()]
+    return reply.day != (DAY_NAMES[on.weekday()] if on.weekday() >= 5 else "weekday")
 
 
 def merge_breaks(old: list[BreakFact], new: list[BreakFact]) -> list[BreakFact]:
@@ -436,7 +475,8 @@ def merge_breaks(old: list[BreakFact], new: list[BreakFact]) -> list[BreakFact]:
 
 def resolve(said: Facts) -> tuple[Facts, list[str]]:
     """Tidy what the user said into what the calculator needs, plus notes for the answer."""
-    return resolve_times(resolve_breaks(resolve_day(said)))
+    facts, notes = resolve_times(resolve_breaks(resolve_day(said)))
+    return facts, date_notes(said, facts) + notes
 
 
 def resolve_breaks(f: Facts) -> Facts:
@@ -471,29 +511,83 @@ def resolve_times(f: Facts) -> tuple[Facts, list[str]]:
 
 
 def resolve_day(f: Facts) -> Facts:
-    """A named day decides the day type: 'tuesday' -> weekday, 'sunday' -> sunday.
-    Public holidays stay public holidays whatever day they fall on."""
-    if not f.day_name or f.day == "public_holiday":
+    """The date decides the day type: 25 December -> public_holiday, 27 December -> sunday.
+
+    From here on date_said is the real date ('2026-12-25'), not the user's words.
+    If the user says it was a public holiday we believe them: some areas have local ones."""
+    if f.date_said and NOT_A_DATE.fullmatch(f.date_said.strip().lower()):
+        f = f.model_copy(update={"date_said": None})
+    on = known_date(f)
+    if not on:
         return f
-    named = f.day_name if f.day_name in ("saturday", "sunday") else "weekday"
-    if f.day not in (None, named):
-        log.info("day %r doesn't match %r, using the named day", f.day, f.day_name)
-    return f.model_copy(update={"day": named})
+    day = "public_holiday" if f.day == "public_holiday" else day_type(on)
+    if f.day not in (None, day):
+        log.info("day %r doesn't match %s, using %r", f.day, on, day)
+    return f.model_copy(update={"day": day, "day_name": DAY_NAMES[on.weekday()],
+                                "date_said": on.isoformat()})
+
+
+def date_notes(said: Facts, facts: Facts) -> list[str]:
+    """Tell the user when the date changed something they might not expect."""
+    on = known_date(facts)
+    if not on:
+        return []
+    notes, holiday = [], holiday_name(on)
+    if said.day_name and said.day_name != facts.day_name:
+        notes.append(f"You said {said.day_name.title()}, but that date is {show_date(on)}. "
+                     "I used the date.")
+    if holiday and said.day != "public_holiday":
+        text = (f"{show_date(on)} is {holiday}, a public holiday in Victoria, so I used public "
+                "holiday rates.")
+        if not said.date_said:
+            text += " If you meant another week, ask again with the date."
+        if holiday == "Melbourne Cup Day":
+            text += " Some areas outside Melbourne have a different holiday instead."
+        notes.append(text)
+    if said.day == "public_holiday" and not holiday and on.year in YEARS_COVERED:
+        notes.append(f"{show_date(on)} isn't on the Victorian public holiday list. I used public "
+                     "holiday rates because you said it was one. Please check the date.")
+    last = on + timedelta(days=1) if crosses_midnight(facts) else on
+    if not {on.year, last.year} <= YEARS_COVERED:
+        notes.append(f"I don't have the public holidays for {last.year} yet, so I couldn't check "
+                     "for one.")
+    if on >= next_rate_change():
+        notes.append("Award rates usually go up on 1 July, so the real rate may be higher.")
+    return notes
 
 
 def today() -> date:
     return datetime.now(ZoneInfo(config.TIMEZONE)).date()
 
 
+def next_rate_change() -> date:
+    """The next 1 July. We don't have the rates after it yet."""
+    now = today()
+    return date(now.year + (now >= date(now.year, 7, 1)), 7, 1)
+
+
+def known_date(f: Facts) -> date | None:
+    """The date of the shift, or None if the user hasn't said enough to know it.
+
+    A date wins. Otherwise a day of the week means the most recent one (today counts).
+    'A public holiday' or 'a weekday' alone could be any date."""
+    if f.date_said:
+        return read_date(f.date_said, today())
+    if f.day == "public_holiday":
+        return None
+    name = f.day_name or (f.day if f.day in DAY_NAMES else None)
+    return last_named(name, today()) if name else None
+
+
 def shift_date(f: Facts) -> date:
     """The date the calculator checks times against and picks rates for.
 
-    A named day -> the most recent such day (today counts). A weekday shift with times
-    but no named day -> the most recent Monday to Friday. Otherwise today, in Australian
-    time: the server clock is UTC, which near 1 July could pick last year's rates."""
+    The real date if we know it. A weekday shift with times but no date or day name -> the
+    most recent Monday to Friday. Otherwise today, in Australian time: the server clock is
+    UTC, which near 1 July could pick last year's rates."""
+    if on := known_date(f):
+        return on
     now = today()
-    if f.day_name:
-        return now - timedelta(days=(now.weekday() - DAY_NAMES.index(f.day_name)) % 7)
     if f.start_time and f.day == "weekday":
         back = max(0, now.weekday() - 4)          # Saturday -> 1 day back, Sunday -> 2
         return now - timedelta(days=back)
@@ -502,7 +596,7 @@ def shift_date(f: Facts) -> date:
 
 def crosses_midnight(f: Facts) -> bool:
     start, end = parse_time(f.start_time), parse_time(f.end_time)
-    return bool(start and end and end <= start)
+    return bool(start and end and end <= start and end != time(0))   # 00:00 is still that day
 
 
 def missing_facts(f: Facts) -> list[str]:
@@ -522,8 +616,13 @@ def missing_facts(f: Facts) -> list[str]:
         if any(b.minutes is None for b in breaks):
             details.append(ASK_BREAK_MINUTES)
     missing = [text for name, text in required.items() if getattr(f, name) is None] + details
-    if f.day == "weekday" and crosses_midnight(f) and not f.day_name:
-        missing.append(ASK_DAY_NAME)              # Friday night past midnight is paid differently
+    if f.date_said and not known_date(f):         # "2 weeks ago", "31/2": ask, never guess
+        return [m for m in missing if m != required["day"]] + [ASK_DATE]
+    if crosses_midnight(f) and not known_date(f):  # the next day's rate depends on it
+        if f.day == "weekday":
+            missing.append(ASK_DAY_NAME)
+        elif f.day == "public_holiday":
+            missing.append(ASK_DATE)              # the next day could be a holiday too
     return missing
 
 

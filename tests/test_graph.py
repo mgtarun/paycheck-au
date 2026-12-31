@@ -260,15 +260,39 @@ def test_past_midnight_without_day_name_asks_which_day(fake):
     assert "which day of the week" in out["answer"]
 
 
-def test_friday_night_past_midnight_is_refused_with_reason(fake):
-    fake(casual_weekday(day_name="friday", start_time="22:00", end_time="02:00"))
-    out = G.ask("Level 2 casual, Friday 10pm to 2am")
-    assert "pay" not in out
-    assert "Monday to Thursday" in out["answer"]
+def test_friday_night_past_midnight_pays_each_day_its_own_rate(fake):
+    fake(casual_weekday(day_name="friday", start_time="18:00", end_time="02:00"))
+    out = G.ask("Level 2 casual, Friday 6pm to 2am")
+    assert out["pay"].total == Decimal("299.09")
+    assert "Base rate, Friday" in out["answer"] and "Base rate, Saturday" in out["answer"]
+    assert "ordinary rate" not in out["answer"]             # there are two, so don't show one
+
+
+def test_saturday_night_works_whatever_day_it_is_asked(fake):
+    fake(G.Facts(intent="pay_calculation", level="Level 2", employment="casual",
+                 day="saturday", start_time="20:00", end_time="01:00"))
+    assert G.ask("Level 2 casual, Saturday 8pm to 1am")["pay"].total == Decimal("209.87")
+
+
+def test_finishing_at_midnight_is_still_that_day(fake):
+    fake(casual_weekday(start_time="18:00", end_time="00:00"))
+    out = G.ask("Level 2 casual, weekday 6pm to midnight")
+    assert out["pay"].total == Decimal("217.85")            # and no need to ask which day
+
+
+def test_public_holiday_past_midnight_asks_for_the_date(fake):
+    fake(G.Facts(intent="pay_calculation", level="Level 2", employment="casual",
+                 day="public_holiday", start_time="21:00", end_time="02:00"))
+    # A day name isn't enough: the next day could be a holiday too, like Boxing Day.
+    assert "the date the shift started" in G.ask("public holiday, 9pm to 2am")["answer"]
 
 
 def test_no_day_info_uses_australian_today(fake):
-    assert G.shift_date(G.Facts(intent="pay_calculation", day="sunday")) == date(2026, 7, 15)
+    assert G.shift_date(G.Facts(intent="pay_calculation")) == date(2026, 7, 15)
+
+
+def test_weekend_day_uses_the_most_recent_one(fake):
+    assert G.shift_date(G.Facts(intent="pay_calculation", day="sunday")) == date(2026, 7, 12)
 
 
 def test_today_uses_configured_timezone(monkeypatch):
